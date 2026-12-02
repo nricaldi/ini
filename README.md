@@ -74,3 +74,17 @@ Record the previous revision before deploying. For a code-only rollback,
 rebuild it and recollect its static assets. For incompatible schema changes,
 stop writes and plan a reverse migration or restore the matching database
 backup, accounting for any data written since the backup.
+
+When rolling back this upgrade to Django 3.0.5, pause traffic and take a
+fresh backup before changing state. Clear all database sessions before
+starting the old release so it can accept requests from browsers with
+Django 5.2 session cookies. This signs everyone out. After rebuilding the
+old image, run these commands against the same persistent state:
+
+```sh
+docker compose run --rm web python manage.py shell -c 'from django.contrib.sessions.models import Session; Session.objects.all().delete()'
+docker compose run --rm web python manage.py collectstatic --clear --noinput
+```
+
+The second command clears the generated `STATIC_ROOT` before copying the old
+assets. Keep traffic paused until collection and any schema rollback are complete.
