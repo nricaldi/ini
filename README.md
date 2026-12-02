@@ -1,6 +1,6 @@
 # INI Services
 
-The site uses Django templates, SQLite, and Gmail SMTP. Docker Compose
+The site uses Django 5.2 LTS templates, SQLite, and Gmail SMTP. Docker Compose
 provides the same Python environment locally and on the server.
 
 ## Local development
@@ -34,7 +34,8 @@ Before migrating the live site, identify the running release, proxy, SQLite
 file and media directory. Use SQLite's backup API or stop writes while taking
 the database backup. Back up uploaded media and rehearse restoring both in
 staging. Use production data from the server rather than the SQLite file in
-the repo. Upgrade the legacy Django release before a public cutover.
+the repo. When upgrading from Django 3.0, plan to sign in to the admin
+again because the old session format is unsupported.
 
 On a host with Docker Compose, check out a specific Git revision. Create a
 persistent state directory outside the checkout and set its owner to the
@@ -73,3 +74,17 @@ Record the previous revision before deploying. For a code-only rollback,
 rebuild it and recollect its static assets. For incompatible schema changes,
 stop writes and plan a reverse migration or restore the matching database
 backup, accounting for any data written since the backup.
+
+When rolling back this upgrade to Django 3.0.5, pause traffic and take a
+fresh backup before changing state. Clear all database sessions before
+starting the old release so it can accept requests from browsers with
+Django 5.2 session cookies. This signs everyone out. After rebuilding the
+old image, run these commands against the same persistent state:
+
+```sh
+docker compose run --rm web python manage.py shell -c 'from django.contrib.sessions.models import Session; Session.objects.all().delete()'
+docker compose run --rm web python manage.py collectstatic --clear --noinput
+```
+
+The second command clears the generated `STATIC_ROOT` before copying the old
+assets. Keep traffic paused until collection and any schema rollback are complete.
