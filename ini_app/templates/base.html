@@ -1,0 +1,35 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="{% static 'style/index.css' %}">
+    {% block extra_head %}{% endblock %}
+    <title>{% block title %}{% endblock %}</title>
+</head>
+<body>
+    <header id="home">
+        <nav id="nav">
+
+            <img src="{% static 'img/logo-gray.svg' %}" alt="logo" class="logo">
+
+            <button class="hamburger" type="button" aria-label="Menu" aria-controls="nav-links" aria-expanded="false">
+                <span class="line"></span>
+                <span class="line"></span>
+                <span class="line"></span>
+            </button>
+
+            <ul class="nav-links" id="nav-links">
+                {% block nav_links %}{% endblock %}
+            </ul>
+        </nav>
+    </header>
+
+    {% block content %}{% endblock %}
+    <script src="{% static 'js/navbar.js' %}"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.2.4/gsap.min.js"></script>
+    {% block scripts %}{% endblock %}
+    <script src="{% static 'js/animations.js' %}"></script>
+</body>
+</html>
