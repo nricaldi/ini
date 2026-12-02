@@ -14,20 +14,19 @@
 
             <img src="{% static 'img/logo-gray.svg' %}" alt="logo" class="logo">
 
-            <div class="hamburger">
-                <div class="line"></div>
-                <div class="line"></div>
-                <div class="line"></div>
-            </div>
-        
-            <ul class="nav-links">
+            <button class="hamburger" type="button" aria-label="Menu" aria-controls="nav-links" aria-expanded="false">
+                <span class="line"></span>
+                <span class="line"></span>
+                <span class="line"></span>
+            </button>
+
+            <ul class="nav-links" id="nav-links">
                 {% block nav_links %}{% endblock %}
             </ul>
         </nav>
     </header>
 
     {% block content %}{% endblock %}
-    <script src="https://cdn.jsdelivr.net/gh/cferdinandi/smooth-scroll@15.0.0/dist/smooth-scroll.polyfills.min.js"></script>
     <script src="{% static 'js/navbar.js' %}"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.2.4/gsap.min.js"></script>
     {% block scripts %}{% endblock %}

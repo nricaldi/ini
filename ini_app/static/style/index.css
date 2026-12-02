@@ -124,6 +124,8 @@ nav {
 }
 
 .hamburger {
+    background: transparent;
+    border: 0;
     position: absolute;
     cursor: pointer;
     right: 5%;
@@ -132,7 +134,12 @@ nav {
     z-index: 2;
 }
 
+.hamburger:focus-visible {
+    outline: 2px solid var(--red);
+}
+
 .line {
+    display: block;
     width: 30px;
     height: 3px;
     margin: 5px;
@@ -140,7 +147,7 @@ nav {
     transition: all 250ms ease-in-out;
 }
 
-.line.open-line {
+.hamburger[aria-expanded="true"] .line {
     background: var(--red);
 }
 
