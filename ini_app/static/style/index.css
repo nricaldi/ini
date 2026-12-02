@@ -641,17 +641,15 @@ nav {
 }
 
 .carousel__track {
+    display: flex;
     list-style: none;
-    position: relative;
     height: 100%;
+    transform: translateX(var(--slide-offset, 0%));
     transition: transform 500ms ease-in;
 }
 
 .carousel__slide {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 100%;
+    flex: 0 0 100%;
 }
 
 .carousel__button {
@@ -723,17 +721,6 @@ nav {
         position: relative;
     }
 
-    .carousel__track {
-        list-style: none;
-        position: relative;
-        height: 100%;
-        transition: transform 500ms ease-in;
-    }
-
-    .carousel__slide {
-        position: relative;
-    }
-
     .carousel__button,
     .carousel__nav {
         display: none;
@@ -753,6 +740,8 @@ nav {
 
     .carousel__track {
         display: grid;
+        transform: none;
+        transition: none;
         grid-template-columns: repeat(3, 1fr);
         grid-template-rows: repeat(3, 1fr);
         grid-gap: 1rem;

@@ -48,7 +48,7 @@
         
     <div class="carousel" id="services">
         <h2>Our <span>Services</span></h2>
-        <button class="carousel__button carousel__button--left hidden"> 
+        <button type="button" class="carousel__button carousel__button--left hidden" aria-label="Previous service">
             <img src="{% static 'img/arrow-left.svg' %}" alt="">
         </button>
 
@@ -219,18 +219,18 @@
             </ul>
         </div>
 
-        <button class="carousel__button carousel__button--right"> 
+        <button type="button" class="carousel__button carousel__button--right" aria-label="Next service">
             <img src="{% static 'img/arrow-right.svg' %}" alt="">
         </button>
 
         <div class="carousel__nav">
-            <button class="carousel__indicator current-slide"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 1" class="carousel__indicator current-slide"></button>
+            <button type="button" aria-label="Show service 2" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 3" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 4" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 5" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 6" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 7" class="carousel__indicator"></button>
         </div>
 
 
