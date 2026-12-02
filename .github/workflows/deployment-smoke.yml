@@ -1,0 +1,87 @@
+name: Deployment smoke test
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: ini-deployment-smoke
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and prepare fresh state
+        run: |
+          state_dir="$(mktemp -d "$RUNNER_TEMP/ini-smoke.XXXXXX")"
+          echo "APP_STATE_DIR=$state_dir" >> "$GITHUB_ENV"
+          export APP_STATE_DIR="$state_dir"
+          cat > .env <<EOF
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          DJANGO_DEBUG=0
+          DJANGO_SECRET_KEY=ini-ci-smoke-only
+          DJANGO_ALLOWED_HOSTS=127.0.0.1
+          EOF
+          docker compose build web
+          docker compose run --rm web python manage.py migrate --noinput
+          docker compose run --rm web python manage.py collectstatic --noinput
+
+      - name: Start Gunicorn and verify HTTP routes
+        run: |
+          docker compose up -d --no-build web
+          base_url=http://127.0.0.1:8000
+          curl --fail --silent --show-error --max-time 5 --retry 15 \
+            --retry-all-errors --retry-delay 1 --retry-max-time 30 \
+            --output /dev/null "$base_url/"
+
+          check_route() {
+            local route="$1" expected="$2" status
+            status="$(curl --fail --silent --show-error --max-time 5 \
+              --output "$APP_STATE_DIR/response.html" --write-out '%{http_code}' \
+              "$base_url$route")"
+            echo "$route returned HTTP $status"
+            test "$status" = 200
+            grep -Fq "$expected" "$APP_STATE_DIR/response.html"
+          }
+          check_route / '<title>INI Services</title>'
+          check_route /gallery '<title>INI Gallery</title>'
+          admin_redirect="$(curl --fail --silent --show-error --max-time 5 \
+            --output /dev/null --write-out '%{http_code} %{redirect_url}' "$base_url/admin/")"
+          test "$admin_redirect" = "302 $base_url/admin/login/?next=/admin/"
+          check_route '/admin/login/?next=/admin/' 'id="id_username"'
+
+      - name: Verify collected static files
+        run: |
+          # The deployment proxy serves this directory directly.
+          cmp ini_app/static/style/index.css "$APP_STATE_DIR/staticfiles/style/index.css"
+          cmp ini_app/static/style/gallery.css "$APP_STATE_DIR/staticfiles/style/gallery.css"
+          test -s "$APP_STATE_DIR/staticfiles/admin/css/base.css"
+
+      - name: Show Compose diagnostics
+        if: failure()
+        run: |
+          docker compose ps --all || true
+          docker compose logs --no-color --tail=100 web || true
+
+      - name: Clean up
+        if: always()
+        run: |
+          teardown_status=0
+          if [ -f .env ]; then
+            docker compose down --volumes --remove-orphans || teardown_status=$?
+            rm -f .env
+          fi
+          if [ -n "${APP_STATE_DIR:-}" ]; then
+            rm -rf -- "$APP_STATE_DIR"
+          fi
+          exit "$teardown_status"
