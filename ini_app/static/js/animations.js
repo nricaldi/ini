@@ -13,7 +13,7 @@ if (window.gsap) {
         if (window.ScrollMagic && ScrollMagic.Scene.prototype) {
             const controller = new ScrollMagic.Controller();
             const services = gsap.from('.service', {opacity: 0, duration: 1, stagger: .2, y: -200});
-            const steps = gsap.from('.step', {opacity: 0, stagger: .6, duration: 1, y: 80});
+            const steps = gsap.from('.step', {opacity: 0, stagger: .6, duration: .5, y: 80});
 
             new ScrollMagic.Scene({triggerElement: '#services'})
                 .setTween(services)
