@@ -1,131 +1,61 @@
-$('#review-form').on('submit', function(event){
+function validationErrors(data) {
+    const name = data.get('name');
+    const message = data.get('message');
+    const email = data.get('email');
+    if (!name && !message && !email) return ['Form cannot be empty'];
 
-    event.preventDefault();
+    const errors = [];
+    if (name.length < 2) errors.push('Name must be at least 2 characters');
+    if (email !== null && email.length < 10) errors.push('Invalid Email');
+    if (message.length < 10) errors.push('Message must be at least 10 characters');
+    return errors;
+}
 
-    let results = "";
+function showFeedback(results, messages, isError = false) {
+    results.replaceChildren(...messages.map(message => {
+        const paragraph = document.createElement('p');
+        if (isError) {
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-exclamation-circle';
+            icon.setAttribute('aria-hidden', 'true');
+            paragraph.append(icon, ' ');
+        }
+        paragraph.append(message);
+        return paragraph;
+    }));
+}
 
-    if($('#review-name').val() == '' && $('#review-message').val() == '') {
-        results += "<p><i class='fas fa-exclamation-circle'></i> Form cannot be empty </p>"
-        $('#review_results').html(results);
-        return;
-    } else if ($('#review-name').val().length < 2 || $('#review-message').val().length < 10 ){
-        if($('#review-name').val().length < 2) {
-            results += "<p><i class='fas fa-exclamation-circle'></i> Name must be at least 2 characters</p>"
-        }   
-        if($('#review-message').val().length < 10) {
-            results += "<p><i class='fas fa-exclamation-circle'></i> Message must be at least 10 characters</p>"
-        }   
-        $('#review_results').html(results);
-        return;
-    } 
-    
-    console.log("form submitted!")  // sanity check
-    create_review();
-});
+function handleForm(formId, resultsId, onSuccess) {
+    const form = document.getElementById(formId);
+    const results = document.getElementById(resultsId);
+    const submitButton = form.querySelector('[type="submit"]');
 
-var csrftoken = document.querySelector('[name=csrfmiddlewaretoken]').value;
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (submitButton.disabled) return;
 
-// function csrfSafeMethod(method) {
-//     // these HTTP methods do not require CSRF protection
-//     // csrfmiddlewaretoken = $('[name="csrfmiddlewaretoken"]').val()
-//     return (/^(GET|HEAD|OPTIONS|TRACE)$/.test(method));
-// }
+        const data = new FormData(form);
+        const errors = validationErrors(data);
+        showFeedback(results, errors, true);
+        if (errors.length) return;
 
-function create_review() {
-    console.log("create review is working!") // sanity check
-    $.ajax({
-        url : "create_review", // the endpoint
-        type : "POST", // http method
-        data : { 
-            name: $('#review-name').val(),
-            rating: $('#review-rating').val(),
-            message : $('#review-message').val(),
-            csrfmiddlewaretoken: csrftoken
-        }, // data sent with the post request
+        submitButton.disabled = true;
+        try {
+            const response = await fetch(form.action, {
+                method: form.method,
+                body: new URLSearchParams(data),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-        // handle a successful response
-        success : function() {
-            $('#review-name').val(''); // remove the value from the input
-            $('#review-rating').val(''); // remove the value from the input
-            $('#review-message').val(''); // remove the value from the input
-            location.reload();
-        },
-        // handle a non-successful response
-        error : function(xhr,errmsg,err) {
-            $('#results').html("<div class='alert-box alert radius' data-alert>Oops! We have encountered an error: "+errmsg); // add the error to the dom 
-            console.log(xhr.status + ": " + xhr.responseText); // provide a bit more info about the error to the console
+            form.reset();
+            onSuccess(results);
+        } catch {
+            showFeedback(results, ['Oops! We have encountered an error.'], true);
+        } finally {
+            submitButton.disabled = false;
         }
     });
-};
+}
 
-
-// ==================================================
-// ==================================================
-// ==================================================
-
-//                  CONTACT FORM
-
-// ==================================================
-// ==================================================
-// ==================================================
-
-
-
-$('#contact-form').on('submit', function(event){
-
-    event.preventDefault();
-    console.log('contact form go');
-    let results = "";
-
-    if($('#contact-name').val() == '' && $('#contact-message').val() == '' && $('#contact-email').val() == '') {
-        results += "<p><i class='fas fa-exclamation-circle'></i> Form cannot be empty </p>"
-        console.log(results)
-        $('#contact_results').html(results);
-        console.log('empty form')
-        return;
-    } else if ($('#contact-name').val().length < 2 || $('#contact-email').val().length < 10 || $('#contact-message').val().length < 10){
-        if($('#contact-name').val().length < 2) {
-            results += "<p><i class='fas fa-exclamation-circle'></i> Name must be at least 2 characters</p>"
-        }   
-        if($('#contact-email').val().length < 5) {
-            results += "<p><i class='fas fa-exclamation-circle'></i> Invalid Email</p>"
-        }   
-        if($('#contact-message').val().length < 10) {
-            results += "<p><i class='fas fa-exclamation-circle'></i> Message must be at least 10 characters</p>"
-        }   
-        $('#contact_results').html(results);
-        return;
-    } 
-    
-    console.log("form submitted!")  // sanity check
-    send_mail();
-});
-
-var csrftoken = document.querySelector('[name=csrfmiddlewaretoken]').value;
-
-function send_mail() {
-    console.log("send mail is working!") // sanity check
-    $.ajax({
-        url : "send_mail", // the endpoint
-        type : "POST", // http method
-        data : { 
-            name: $('#contact-name').val(),
-            email: $('#contact-email').val(),
-            message : $('#contact-message').val(),
-            csrfmiddlewaretoken: csrftoken
-        }, // data sent with the post request
-
-        // handle a successful response
-        success : function() {
-            $('#contact-name').val(''); // remove the value from the input
-            $('#contact-email').val(''); // remove the value from the input
-            $('#contact-message').val(''); // remove the value from the input
-            // location.reload();
-            $('#contact_results').html("<p>Email Sent.</p>");
-        },
-        // handle a non-successful response
-        error : function(xhr,errmsg,err) {
-            console.log(xhr.status + ": " + xhr.responseText); // provide a bit more info about the error to the console
-        }
-    });
-};
+handleForm('review-form', 'review_results', () => window.location.reload());
+handleForm('contact-form', 'contact_results', results => showFeedback(results, ['Email Sent.']));
