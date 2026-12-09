@@ -3,7 +3,7 @@ name: Deployment smoke test
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [master, staging]
 
 permissions:
   contents: read
