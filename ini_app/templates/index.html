@@ -358,7 +358,8 @@
     
                 <div id="contact_results" aria-live="polite"></div>
     
-                <form action="/send_mail" method="post" id="contact-form">
+                <form action="/send_mail" method="post" id="contact-form"
+                    data-success-message="{% if contact_email_disabled %}Preview submission received. Email delivery is disabled.{% else %}Email Sent.{% endif %}">
                     {% csrf_token %} 
                     <p class="form-name">
                         <input type="text" name="name" placeholder="Name" id="contact-name"></input>
