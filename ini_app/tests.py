@@ -63,6 +63,18 @@ class SiteFlowsTests(TestCase):
         self.assertContains(response, self.image.name)
         self.assertContains(response, self.image.description)
 
+    @override_settings(DISABLE_CONTACT_EMAIL=True)
+    @patch('ini_app.views.smtplib.SMTP')
+    def test_contact_submission_succeeds_without_smtp_when_disabled(self, smtp_class):
+        response = self.post_form(
+            '/send_mail',
+            {'name': 'Preview visitor', 'email': 'preview@example.test', 'message': 'Preview only.'},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        smtp_class.assert_not_called()
+
+    @override_settings(DISABLE_CONTACT_EMAIL=False)
     @patch('ini_app.views.EMAIL_ADDRESS', 'site@example.test')
     @patch('ini_app.views.EMAIL_PASSWORD', 'local-smtp-password')
     @patch('ini_app.views.smtplib.SMTP')
