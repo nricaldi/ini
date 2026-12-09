@@ -87,3 +87,113 @@ jobs:
             rm -rf -- "$APP_STATE_DIR"
           fi
           exit "$teardown_status"
+
+  preview-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PREVIEW_SMOKE_PASSWORD: preview-ci-only
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare test state and start HTTPS preview
+        run: |
+          state_dir="$(mktemp -d "$RUNNER_TEMP/ini-preview.XXXXXX")"
+          mkdir "$state_dir/media" "$state_dir/staticfiles"
+          printf 'Preview upload\n' > "$state_dir/media/sample.txt"
+          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$PREVIEW_SMOKE_PASSWORD")"
+          umask 077
+          cat > .env.preview <<ENV
+          PREVIEW_HOST=localhost
+          PREVIEW_USER=preview
+          PREVIEW_PASSWORD_HASH='$hash'
+          PREVIEW_SECRET_KEY='$(openssl rand -hex 32)'
+          PREVIEW_STATE_DIR=$state_dir
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+          docker compose --project-name ini-preview-ci --env-file .env.preview \
+            -f compose.yaml -f compose.preview.yaml config --format json |
+            jq -e --arg state_dir "$state_dir" '
+              .services.web as $web |
+              ($web.ports // [] | length == 0) and
+              ($web.networks | keys == ["app"]) and
+              .networks.app.internal and
+              ($web.volumes | length == 1 and .[0].source == $state_dir) and
+              ($web.environment | has("EMAIL_USER") or has("EMAIL_PASS") | not)
+            ' > /dev/null
+          preview() {
+            docker compose --project-name ini-preview-ci --env-file .env.preview \
+              -f compose.yaml -f compose.preview.yaml "$@"
+          }
+          preview build web
+          preview run --rm --no-deps web python manage.py migrate --noinput
+          preview run --rm --no-deps web python manage.py collectstatic --noinput
+          preview up -d --no-build
+
+      - name: Verify TLS, authentication, and preview routes
+        run: |
+          preview() {
+            docker compose --project-name ini-preview-ci --env-file .env.preview \
+              -f compose.yaml -f compose.preview.yaml "$@"
+          }
+          ca_cert="$RUNNER_TEMP/preview-ca.crt"
+          for attempt in {1..15}; do
+            if preview cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then
+              break
+            fi
+            sleep 1
+          done
+          test -s "$ca_cert"
+
+          redirect="$(curl -fsS --max-time 5 -o /dev/null \
+            -w '%{http_code} %{redirect_url}' http://localhost/)"
+          test "$redirect" = '308 https://localhost/'
+
+          body="$RUNNER_TEMP/preview-response"
+          curl -fsS --retry 15 --retry-all-errors --retry-max-time 30 --max-time 5 \
+            --cacert "$ca_cert" --user "preview:$PREVIEW_SMOKE_PASSWORD" \
+            https://localhost/ -o "$body"
+          grep -Fq '<title>INI Services</title>' "$body"
+
+          for route in / /gallery /admin/ /static/style/index.css /media/sample.txt /send_mail; do
+            status="$(curl -sS --max-time 5 --cacert "$ca_cert" \
+              -o /dev/null -w '%{http_code}' "https://localhost$route")"
+            test "$status" = 401
+          done
+
+          check_route() {
+            curl -fsS --max-time 5 --cacert "$ca_cert" \
+              --user "preview:$PREVIEW_SMOKE_PASSWORD" "https://localhost$1" -o "$body"
+          }
+          check_route /gallery
+          grep -Fq '<title>INI Gallery</title>' "$body"
+          check_route '/admin/login/?next=/admin/'
+          grep -Fq 'id="id_username"' "$body"
+          check_route /static/style/index.css
+          cmp ini_app/static/style/index.css "$body"
+          check_route /media/sample.txt
+          grep -Fxq 'Preview upload' "$body"
+
+      - name: Show preview diagnostics
+        if: failure()
+        run: |
+          if [ -f .env.preview ]; then
+            docker compose --project-name ini-preview-ci --env-file .env.preview \
+              -f compose.yaml -f compose.preview.yaml logs --no-color --tail=100 proxy web
+          fi
+
+      - name: Stop preview
+        if: always()
+        run: |
+          if [ -f .env.preview ]; then
+            docker compose --project-name ini-preview-ci --env-file .env.preview \
+              -f compose.yaml -f compose.preview.yaml down --volumes --remove-orphans
+            rm -f .env.preview
+          fi
