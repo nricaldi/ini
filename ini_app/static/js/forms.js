@@ -48,7 +48,7 @@ function handleForm(formId, resultsId, onSuccess) {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
             form.reset();
-            onSuccess(results);
+            onSuccess(results, form);
         } catch {
             showFeedback(results, ['Oops! We have encountered an error.'], true);
         } finally {
@@ -58,4 +58,6 @@ function handleForm(formId, resultsId, onSuccess) {
 }
 
 handleForm('review-form', 'review_results', () => window.location.reload());
-handleForm('contact-form', 'contact_results', results => showFeedback(results, ['Email Sent.']));
+handleForm('contact-form', 'contact_results', (results, form) => {
+    showFeedback(results, [form.dataset.successMessage]);
+});

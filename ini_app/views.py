@@ -24,7 +24,8 @@ def index(request):
         
 
     context = {
-        "last_three": last_three
+        "last_three": last_three,
+        "contact_email_disabled": settings.DISABLE_CONTACT_EMAIL,
     }
 
     return render(request, "index.html", context)

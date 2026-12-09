@@ -66,6 +66,7 @@ class SiteFlowsTests(TestCase):
     @override_settings(DISABLE_CONTACT_EMAIL=True)
     @patch('ini_app.views.smtplib.SMTP')
     def test_contact_submission_succeeds_without_smtp_when_disabled(self, smtp_class):
+        self.assertContains(self.client.get('/'), 'Preview submission received. Email delivery is disabled.')
         response = self.post_form(
             '/send_mail',
             {'name': 'Preview visitor', 'email': 'preview@example.test', 'message': 'Preview only.'},
