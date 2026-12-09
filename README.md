@@ -39,8 +39,8 @@ Before migrating the live site, identify the running release, proxy, SQLite
 file and media directory. Use SQLite's backup API or stop writes while taking
 the database backup. Back up uploaded media and rehearse restoring both in a
 restricted recovery environment. Use production data from the server rather
-than the SQLite file in the repo. When upgrading from Django 3.0, plan to sign in to the admin
-again because the old session format is unsupported.
+than the SQLite file in the repo. When upgrading from Django 3.0, plan to sign
+in to the admin again because the old session format is unsupported.
 
 On a host with Docker Compose, check out a specific Git revision. Create a
 persistent state directory outside the checkout and set its owner to the

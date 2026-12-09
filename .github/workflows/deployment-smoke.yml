@@ -118,6 +118,7 @@ jobs:
           APP_UID=$(id -u)
           APP_GID=$(id -g)
           ENV
+          printf '%s\n' 'EMAIL_USER=base-only@example.test' 'EMAIL_PASS=base-only' > .env
           docker compose --project-name ini-preview-ci --env-file .env.preview \
             -f compose.yaml -f compose.preview.yaml config --format json |
             jq -e --arg state_dir "$state_dir" '
@@ -181,6 +182,20 @@ jobs:
           check_route /media/sample.txt
           grep -Fxq 'Preview upload' "$body"
 
+          cookies="$RUNNER_TEMP/preview-cookies"
+          curl -fsS --max-time 5 --cacert "$ca_cert" \
+            --user "preview:$PREVIEW_SMOKE_PASSWORD" --cookie-jar "$cookies" \
+            https://localhost/ -o /dev/null
+          csrf_token="$(awk '$6 == "csrftoken" {print $7}' "$cookies")"
+          test -n "$csrf_token"
+          curl -fsS --max-time 5 --cacert "$ca_cert" \
+            --user "preview:$PREVIEW_SMOKE_PASSWORD" --cookie "$cookies" \
+            --header 'Origin: https://localhost' \
+            --data-urlencode "csrfmiddlewaretoken=$csrf_token" \
+            --data 'name=Preview&email=preview%40example.test&message=Smoke-test' \
+            https://localhost/send_mail -o "$body"
+          test ! -s "$body"
+
       - name: Show preview diagnostics
         if: failure()
         run: |
@@ -195,5 +210,5 @@ jobs:
           if [ -f .env.preview ]; then
             docker compose --project-name ini-preview-ci --env-file .env.preview \
               -f compose.yaml -f compose.preview.yaml down --volumes --remove-orphans
-            rm -f .env.preview
+            rm -f .env.preview .env
           fi
