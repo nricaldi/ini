@@ -28,13 +28,18 @@ install `requirements.txt`, and use `manage.py` directly. Set
 so you don't modify the database tracked in Git. Set environment variables in
 your shell for native runs.
 
+## Private staging preview
+
+See the [staging preview runbook](deploy/preview/README.md) for a private
+HTTPS preview of `staging` with its own test data.
+
 ## Deploy on Linode
 
 Before migrating the live site, identify the running release, proxy, SQLite
 file and media directory. Use SQLite's backup API or stop writes while taking
-the database backup. Back up uploaded media and rehearse restoring both in
-staging. Use production data from the server rather than the SQLite file in
-the repo. When upgrading from Django 3.0, plan to sign in to the admin
+the database backup. Back up uploaded media and rehearse restoring both in a
+restricted recovery environment. Use production data from the server rather
+than the SQLite file in the repo. When upgrading from Django 3.0, plan to sign in to the admin
 again because the old session format is unsupported.
 
 On a host with Docker Compose, check out a specific Git revision. Create a
