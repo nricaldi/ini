@@ -1,11 +1,14 @@
+import smtplib
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.core.cache import cache
+from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
 
-from .models import Image, Testimonial
+from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
 
 
 @override_settings(
@@ -66,40 +69,91 @@ class SiteFlowsTests(TestCase):
         self.assertContains(response, self.image.name)
         self.assertContains(response, self.image.description)
 
-    @override_settings(DISABLE_CONTACT_EMAIL=True)
-    @patch('ini_app.views.smtplib.SMTP')
-    def test_contact_submission_succeeds_without_smtp_when_disabled(self, smtp_class):
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=True,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    )
+    def test_contact_submission_saves_disabled_without_email_when_disabled(self):
         self.assertContains(self.client.get('/'), 'Preview submission received. Email delivery is disabled.')
-        response = self.post_form(
-            '/send_mail',
-            {'name': 'Preview visitor', 'email': 'preview@example.test', 'message': 'Preview only.'},
-        )
+        with self.assertLogs('ini_app.contact', level='INFO') as logs:
+            response = self.post_form(
+                '/send_mail',
+                {'name': 'Preview visitor', 'email': 'preview@example.test', 'message': 'Preview only.'},
+            )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
-        smtp_class.assert_not_called()
+        self.assertEqual(len(mail.outbox), 0)
+        submission = ContactSubmission.objects.get()
+        self.assertEqual(submission.status, ContactSubmission.Status.DISABLED)
+        attempt = submission.notification_attempts.get()
+        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.DISABLED)
+        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.CONFIGURATION)
+        self.assertEqual(attempt.exception_class, '')
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={submission.pk}', joined_logs)
+        self.assertIn('stage=configuration', joined_logs)
+        self.assertIn('outcome=disabled', joined_logs)
+        self.assertNotIn('Preview visitor', joined_logs)
+        self.assertNotIn('preview@example.test', joined_logs)
 
-    @override_settings(DISABLE_CONTACT_EMAIL=False)
-    @patch('ini_app.views.EMAIL_ADDRESS', 'site@example.test')
-    @patch('ini_app.views.EMAIL_PASSWORD', 'local-smtp-password')
-    @patch('ini_app.views.smtplib.SMTP')
-    def test_contact_sends_message_through_smtp(self, smtp_class):
-        response = self.post_form(
-            '/send_mail',
-            {'name': 'Test customer', 'email': 'customer@example.test', 'message': 'Please call me.'},
-        )
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_persists_before_send_and_delivers_via_django_email(self):
+        self.assertContains(self.client.get('/'), 'Your message has been received.')
+        observed_before_send = []
+        original_send = mail.EmailMessage.send
+
+        def send_with_db_check(email_msg, fail_silently=False):
+            saved = ContactSubmission.objects.get()
+            observed_before_send.append((saved.pk, saved.status))
+            return original_send(email_msg, fail_silently=fail_silently)
+
+        with patch.object(mail.EmailMessage, 'send', autospec=True, side_effect=send_with_db_check):
+            with self.assertLogs('ini_app.contact', level='INFO') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {
+                        'name': '  Test customer  ',
+                        'email': '  customer@example.test  ',
+                        'message': '  Please call me back soon.  ',
+                    },
+                )
+
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
-        smtp_class.assert_called_once_with('smtp.gmail.com', 587)
-        smtp = smtp_class.return_value.__enter__.return_value
-        smtp.starttls.assert_called_once_with()
-        smtp.login.assert_called_once_with('site@example.test', 'local-smtp-password')
-        sender, _, message = smtp.sendmail.call_args.args
-        self.assertEqual(sender, 'site@example.test')
-        self.assertIn('Subject: INI SERVICES CONTACT FORM', message)
-        self.assertIn('Name: Test customer', message)
-        self.assertIn('Email: customer@example.test', message)
-        self.assertIn('Message: Please call me.', message)
-        smtp.sendmail.assert_called_once()
+        submission = ContactSubmission.objects.get()
+        self.assertEqual(observed_before_send, [(submission.pk, ContactSubmission.Status.PENDING)])
+        self.assertEqual(submission.name, 'Test customer')
+        self.assertEqual(submission.email, 'customer@example.test')
+        self.assertEqual(submission.message, 'Please call me back soon.')
+        self.assertEqual(submission.status, ContactSubmission.Status.SENT)
+
+        attempt = submission.notification_attempts.get()
+        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.SENT)
+        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.DELIVERY)
+        self.assertEqual(attempt.exception_class, '')
+
+        self.assertEqual(len(mail.outbox), 1)
+        sent = mail.outbox[0]
+        self.assertEqual(sent.from_email, 'noreply@example.test')
+        self.assertEqual(sent.to, ['leads@example.test'])
+        self.assertEqual(sent.reply_to, ['customer@example.test'])
+        self.assertEqual(sent.subject, 'INI SERVICES CONTACT FORM')
+        self.assertIn('Name: Test customer', sent.body)
+        self.assertIn('Email: customer@example.test', sent.body)
+        self.assertIn('Message: Please call me back soon.', sent.body)
+
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={submission.pk}', joined_logs)
+        self.assertIn('stage=delivery', joined_logs)
+        self.assertIn('outcome=sent', joined_logs)
+        self.assertNotIn('Test customer', joined_logs)
+        self.assertNotIn('customer@example.test', joined_logs)
+        self.assertNotIn('Please call me back soon.', joined_logs)
 
     def test_admin_login_and_changelists(self):
         review = Testimonial.objects.create(name='Admin review', rating=5, message='Great job')
@@ -123,9 +177,11 @@ class SiteFlowsTests(TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-    @override_settings(DISABLE_CONTACT_EMAIL=True)
-    @patch('ini_app.views.smtplib.SMTP')
-    def test_contact_validation_rejects_invalid_and_unbounded_inputs(self, smtp_class):
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=True,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+    )
+    def test_contact_validation_rejects_invalid_and_unbounded_inputs(self):
         response = self.post_form(
             '/send_mail',
             {'name': ' A ', 'email': 'not-an-email', 'message': '   short   '},
@@ -134,7 +190,8 @@ class SiteFlowsTests(TestCase):
         payload = response.json()
         self.assertIn('errors', payload)
         self.assertEqual(len(payload['errors']), 3)
-        smtp_class.assert_not_called()
+        self.assertEqual(ContactSubmission.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
 
         response = self.post_form(
             '/send_mail',
@@ -142,32 +199,16 @@ class SiteFlowsTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(len(response.json()['errors']), 2)
-        smtp_class.assert_not_called()
+        self.assertEqual(ContactSubmission.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
 
-    @override_settings(DISABLE_CONTACT_EMAIL=False)
-    @patch('ini_app.views.EMAIL_ADDRESS', 'site@example.test')
-    @patch('ini_app.views.EMAIL_PASSWORD', 'local-smtp-password')
-    @patch('ini_app.views.smtplib.SMTP')
-    def test_contact_trims_valid_fields(self, smtp_class):
-        response = self.post_form(
-            '/send_mail',
-            {
-                'name': '  Trimmed Name  ',
-                'email': '  trimmed@example.test  ',
-                'message': '  Please call me back soon.  ',
-            },
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b'')
-        smtp = smtp_class.return_value.__enter__.return_value
-        _, _, message = smtp.sendmail.call_args.args
-        self.assertIn('Name: Trimmed Name ', message)
-        self.assertIn('Email: trimmed@example.test ', message)
-        self.assertIn('Message: Please call me back soon.', message)
-
-    @override_settings(DISABLE_CONTACT_EMAIL=False)
-    @patch('ini_app.views.smtplib.SMTP')
-    def test_contact_honeypot_returns_silent_empty_200(self, smtp_class):
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_honeypot_returns_silent_empty_200(self):
         self.assertContains(self.client.get('/'), 'name="website"')
         response = self.post_form(
             '/send_mail',
@@ -180,7 +221,155 @@ class SiteFlowsTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
-        smtp_class.assert_not_called()
+        self.assertEqual(ContactSubmission.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_db_save_failure_returns_500_without_sending_email(self):
+        with patch.object(
+            ContactSubmission.objects,
+            'create',
+            side_effect=DatabaseError('sensitive sqlite error for secret@example.test'),
+        ):
+            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {
+                        'name': 'Private Lead',
+                        'email': 'secret@example.test',
+                        'message': 'Do not leak this text.',
+                    },
+                )
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('error', response.json())
+        self.assertEqual(len(mail.outbox), 0)
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn('exception_class=DatabaseError', joined_logs)
+        self.assertNotIn('Private Lead', joined_logs)
+        self.assertNotIn('secret@example.test', joined_logs)
+        self.assertNotIn('sensitive sqlite error', joined_logs)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.smtp.EmailBackend',
+        EMAIL_HOST='smtp.gmail.com',
+        EMAIL_HOST_USER='',
+        EMAIL_HOST_PASSWORD='',
+        DEFAULT_FROM_EMAIL='',
+        CONTACT_RECIPIENT_EMAIL='',
+    )
+    def test_contact_missing_config_retains_lead_and_returns_empty_200(self):
+        with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+            response = self.post_form(
+                '/send_mail',
+                {
+                    'name': 'Config Test',
+                    'email': 'config@example.test',
+                    'message': 'Lead must still be saved.',
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        submission = ContactSubmission.objects.get()
+        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
+        attempt = submission.notification_attempts.get()
+        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.FAILED)
+        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.CONFIGURATION)
+        self.assertEqual(attempt.exception_class, '')
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={submission.pk}', joined_logs)
+        self.assertIn('stage=configuration', joined_logs)
+        self.assertIn('outcome=failed', joined_logs)
+        self.assertNotIn('config@example.test', joined_logs)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_construction_delivery_zero_send_and_status_update_failures(self):
+        # 1. Construction error
+        with patch(
+            'ini_app.contact._build_contact_email',
+            side_effect=ValueError('raw header leak user1@example.test'),
+        ):
+            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {'name': 'User One', 'email': 'user1@example.test', 'message': 'Construction test message.'},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        sub1 = ContactSubmission.objects.get(email='user1@example.test')
+        self.assertEqual(sub1.status, ContactSubmission.Status.FAILED)
+        att1 = sub1.notification_attempts.get()
+        self.assertEqual(att1.stage, ContactNotificationAttempt.Stage.CONSTRUCTION)
+        self.assertEqual(att1.exception_class, 'ValueError')
+        self.assertNotIn('raw header leak', '\n'.join(logs.output))
+        self.assertNotIn('user1@example.test', '\n'.join(logs.output))
+
+        # 2. Delivery exception
+        with patch.object(
+            mail.EmailMessage,
+            'send',
+            side_effect=smtplib.SMTPAuthenticationError(535, b'super-secret-smtp-error'),
+        ):
+            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {'name': 'User Two', 'email': 'user2@example.test', 'message': 'Delivery exception message.'},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        sub2 = ContactSubmission.objects.get(email='user2@example.test')
+        self.assertEqual(sub2.status, ContactSubmission.Status.FAILED)
+        att2 = sub2.notification_attempts.get()
+        self.assertEqual(att2.stage, ContactNotificationAttempt.Stage.DELIVERY)
+        self.assertEqual(att2.exception_class, 'SMTPAuthenticationError')
+        self.assertNotIn('super-secret-smtp-error', '\n'.join(logs.output))
+        self.assertNotIn('user2@example.test', '\n'.join(logs.output))
+
+        # 3. Zero sends
+        with patch.object(mail.EmailMessage, 'send', return_value=0):
+            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {'name': 'User Three', 'email': 'user3@example.test', 'message': 'Zero send test message.'},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        sub3 = ContactSubmission.objects.get(email='user3@example.test')
+        self.assertEqual(sub3.status, ContactSubmission.Status.FAILED)
+        att3 = sub3.notification_attempts.get()
+        self.assertEqual(att3.stage, ContactNotificationAttempt.Stage.DELIVERY)
+        self.assertEqual(att3.exception_class, '')
+        self.assertIn('stage=delivery', '\n'.join(logs.output))
+
+        # 4. Status update failure after delivery still returns empty 200 and logs safely
+        with patch.object(
+            ContactNotificationAttempt.objects,
+            'create',
+            side_effect=DatabaseError('status db leak user4@example.test'),
+        ):
+            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {'name': 'User Four', 'email': 'user4@example.test', 'message': 'Status update failure test.'},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        self.assertTrue(ContactSubmission.objects.filter(email='user4@example.test').exists())
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn('stage=status_update', joined_logs)
+        self.assertIn('exception_class=DatabaseError', joined_logs)
+        self.assertNotIn('status db leak', joined_logs)
+        self.assertNotIn('user4@example.test', joined_logs)
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=True,

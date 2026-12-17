@@ -1,17 +1,15 @@
 from django.conf import settings
-from django.shortcuts import render, redirect
+from django.shortcuts import render
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_POST
-from .contact import is_contact_rate_limited
+from .contact import (
+    is_contact_rate_limited,
+    log_contact_event,
+    notify_contact_submission,
+)
 from .forms import ContactForm
-from .models import Testimonial
-from .models import Image
-import os
-import smtplib
-
-EMAIL_ADDRESS = os.environ.get('EMAIL_USER')
-EMAIL_PASSWORD = os.environ.get('EMAIL_PASS')
+from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
 
 # Create your views here.
 def index(request): 
@@ -70,30 +68,26 @@ def send_mail(request):
         ]
         return JsonResponse({'errors': errors}, status=400)
 
-    if settings.DISABLE_CONTACT_EMAIL:
-        return HttpResponse()
+    try:
+        submission = ContactSubmission.objects.create(
+            name=form.cleaned_data['name'],
+            email=form.cleaned_data['email'],
+            message=form.cleaned_data['message'],
+            status=ContactSubmission.Status.PENDING,
+        )
+    except Exception as exc:
+        log_contact_event(
+            submission_id='none',
+            stage=ContactNotificationAttempt.Stage.STATUS_UPDATE,
+            outcome=ContactNotificationAttempt.Outcome.FAILED,
+            exception_class=type(exc).__name__,
+        )
+        return JsonResponse(
+            {'error': 'We could not save your message right now. Please try again later.'},
+            status=500,
+        )
 
-    with smtplib.SMTP('smtp.gmail.com', 587) as smtp:
-        smtp.ehlo()
-        smtp.starttls()
-        smtp.ehlo()
-
-        smtp.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-
-        name = form.cleaned_data['name']
-        email = form.cleaned_data['email']
-        message = form.cleaned_data['message']
-
-        subject = 'INI SERVICES CONTACT FORM'
-        body = f'Name: {name} \nEmail: {email} \nMessage: {message}'
-
-        msg = f'Subject: {subject}\n\n{body}'
-
-        receiver = 'nricaldi.nr@gmail.com'
-
-        smtp.sendmail(EMAIL_ADDRESS, receiver, msg)
-
-    # return redirect("/")
+    notify_contact_submission(submission)
     return HttpResponse()
 
 
