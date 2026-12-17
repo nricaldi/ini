@@ -1,6 +1,10 @@
 from django.conf import settings
 from django.shortcuts import render, redirect
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_POST
+from .contact import is_contact_rate_limited
+from .forms import ContactForm
 from .models import Testimonial
 from .models import Image
 import os
@@ -43,7 +47,29 @@ def create_review(request):
     else: 
         return HttpResponse()
 
-def send_mail(request, method="POST"):
+@require_POST
+@csrf_protect
+def send_mail(request):
+    if is_contact_rate_limited(request):
+        window = getattr(settings, 'CONTACT_RATE_LIMIT_WINDOW', 600)
+        return JsonResponse(
+            {'error': 'Too many messages sent. Please wait a few minutes and try again.'},
+            status=429,
+            headers={'Retry-After': str(window)},
+        )
+
+    if request.POST.get('website', '').strip():
+        return HttpResponse()
+
+    form = ContactForm(request.POST)
+    if not form.is_valid():
+        errors = [
+            message
+            for field_errors in form.errors.values()
+            for message in field_errors
+        ]
+        return JsonResponse({'errors': errors}, status=400)
+
     if settings.DISABLE_CONTACT_EMAIL:
         return HttpResponse()
 
@@ -54,9 +80,9 @@ def send_mail(request, method="POST"):
 
         smtp.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
 
-        name = request.POST['name']
-        email = request.POST['email']
-        message = request.POST['message']
+        name = form.cleaned_data['name']
+        email = form.cleaned_data['email']
+        message = form.cleaned_data['message']
 
         subject = 'INI SERVICES CONTACT FORM'
         body = f'Name: {name} \nEmail: {email} \nMessage: {message}'

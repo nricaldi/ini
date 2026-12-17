@@ -20,6 +20,14 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+CONTACT_TRUSTED_PROXIES = [
+    proxy.strip() for proxy in
+    os.environ.get("DJANGO_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+    if proxy.strip()
+]
+CONTACT_RATE_LIMIT_MAX = 5
+CONTACT_RATE_LIMIT_WINDOW = 600
+
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SESSION_COOKIE_SECURE = True
