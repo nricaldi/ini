@@ -1,7 +1,7 @@
 # INI Services
 
-The site uses Django 5.2 LTS templates, SQLite, and Gmail SMTP. Docker Compose
-provides the same Python environment locally and on the server.
+The site uses Django 5.2 LTS templates, SQLite, and Gmail SMTP. Use Docker
+Compose for local development and CI.
 
 ## Local development
 
@@ -28,14 +28,40 @@ install `requirements.txt`, and use `manage.py` directly. Set
 so you don't modify the database tracked in Git. Set environment variables in
 your shell for native runs.
 
+## Private staging preview
+
+The [staging preview](https://staging.iniservices.com/) runs on the Linode as
+`brok`. Gunicorn listens on `127.0.0.1:18000`, and Apache provides HTTPS and
+the preview password. Staging has its own SQLite database and uploads, and
+contact submissions skip email delivery.
+
+1. From your checkout, make sure you can run `ssh ini-staging`. Set up that
+   alias in `~/.ssh/config` with `HostName 74.207.235.62`, `User brok`, and
+   `IdentityFile` pointing to your authorized SSH key. If you already use
+   another alias, pass it as `STAGING_SSH=your-alias` to the Make commands.
+2. Merge the changes into `staging` and wait for the smoke checks to pass.
+3. Run `make staging-deploy`. It fetches the latest `staging` commit, verifies
+   email suppression, backs up the staging database, applies migrations,
+   collects static files, and restarts the staging service. If migration or
+   the localhost health check fails, it restores the previous release.
+4. Open the staging URL and confirm it loads with the preview login. Use
+   `make staging-status` for the deployed revision and service status, or
+   `make staging-logs` for the last 50 journal entries.
+
+Routine deploys assume the Linode already has `ini-staging.service` enabled
+for `brok`, Python 3.11 in `~/ini-staging/runtime/python`, and the preview
+settings in `~/ini-staging/staging.env`. Releases and their database backups
+are kept under `~/ini-staging/releases/`. If you need an isolated preview on
+a different host, see the [Docker Compose setup](deploy/preview/README.md).
+
 ## Deploy on Linode
 
 Before migrating the live site, identify the running release, proxy, SQLite
 file and media directory. Use SQLite's backup API or stop writes while taking
-the database backup. Back up uploaded media and rehearse restoring both in
-staging. Use production data from the server rather than the SQLite file in
-the repo. When upgrading from Django 3.0, plan to sign in to the admin
-again because the old session format is unsupported.
+the database backup. Back up uploaded media and rehearse restoring both in a
+restricted recovery environment. Use production data from the server rather
+than the SQLite file in the repo. When upgrading from Django 3.0, plan to sign
+in to the admin again because the old session format is unsupported.
 
 On a host with Docker Compose, check out a specific Git revision. Create a
 persistent state directory outside the checkout and set its owner to the

@@ -1,0 +1,21 @@
+https://{$PREVIEW_HOST} {
+	route {
+		header X-Robots-Tag "noindex, nofollow"
+		basic_auth {
+			{env.PREVIEW_USER} {env.PREVIEW_PASSWORD_HASH}
+		}
+		handle_path /static/* {
+			root * /srv/static
+			file_server
+		}
+		handle_path /media/* {
+			root * /srv/media
+			file_server
+		}
+		handle {
+			reverse_proxy web:8000 {
+				header_up -Authorization
+			}
+		}
+	}
+}

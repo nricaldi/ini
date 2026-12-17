@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.shortcuts import render, redirect
 from django.http import HttpResponse
 from .models import Testimonial
@@ -23,7 +24,8 @@ def index(request):
         
 
     context = {
-        "last_three": last_three
+        "last_three": last_three,
+        "contact_email_disabled": settings.DISABLE_CONTACT_EMAIL,
     }
 
     return render(request, "index.html", context)
@@ -42,6 +44,8 @@ def create_review(request):
         return HttpResponse()
 
 def send_mail(request, method="POST"):
+    if settings.DISABLE_CONTACT_EMAIL:
+        return HttpResponse()
 
     with smtplib.SMTP('smtp.gmail.com', 587) as smtp:
         smtp.ehlo()
