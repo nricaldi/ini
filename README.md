@@ -18,9 +18,10 @@ docker compose run --rm --service-ports web python manage.py runserver 0.0.0.0:8
 
 Open http://localhost:8000. To create a local admin, run
 `docker compose run --rm web python manage.py createsuperuser`. Rebuild the
-image after editing source. Set `EMAIL_USER` and `EMAIL_PASS` in `.env` only
-when intentionally testing delivery. The legacy contact form sends to the
-recipient configured in the application.
+image after editing source. Leave `DJANGO_CONTACT_RECIPIENT_EMAIL` and SMTP
+credentials empty (or set `DJANGO_DISABLE_CONTACT_EMAIL=1`) in `.env` unless
+intentionally testing delivery. Contact submissions are saved to SQLite before
+any email notification is attempted.
 
 For a native development setup, use Python 3.11, create a virtual environment,
 install `requirements.txt`, and use `manage.py` directly. Set
@@ -73,7 +74,14 @@ the checkout's `.env`:
 - `APP_PORT` — loopback port for the proxy, default `8000`.
 - `DJANGO_DEBUG=0`, `DJANGO_ALLOWED_HOSTS` (comma-separated public hostnames),
   and a fresh, private `DJANGO_SECRET_KEY`.
-- `EMAIL_USER` and `EMAIL_PASS` — current SMTP credentials.
+- `DJANGO_CONTACT_RECIPIENT_EMAIL` — destination inbox for contact leads.
+- `DJANGO_EMAIL_HOST_USER` and `DJANGO_EMAIL_HOST_PASSWORD` (or legacy
+  `EMAIL_USER` and `EMAIL_PASS`) — current SMTP credentials, plus optional
+  `DJANGO_DEFAULT_FROM_EMAIL`, `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
+  `DJANGO_EMAIL_USE_TLS`, `DJANGO_EMAIL_USE_SSL`, `DJANGO_EMAIL_TIMEOUT`, and
+  `DJANGO_EMAIL_BACKEND`.
+- `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs/CIDRs (defaults to
+  `127.0.0.1,::1`) trusted for `X-Forwarded-For` client IP resolution.
 
 Keep `.env` private. Restore the database as `db.sqlite3` and the uploads
 under `media/` inside the state directory.
@@ -114,3 +122,57 @@ docker compose run --rm web python manage.py collectstatic --clear --noinput
 
 The second command clears the generated `STATIC_ROOT` before copying the old
 assets. Keep traffic paused until collection and any schema rollback are complete.
+
+## Contact form reliability & operations
+
+Valid contact submissions are committed to SQLite (`ContactSubmission`) before
+email delivery is attempted, and every notification attempt is recorded in
+`ContactNotificationAttempt`. If email delivery fails or is misconfigured, the
+lead is retained in the database as `failed` and the visitor still receives a
+confirmation response (`Your message has been received.`). When
+`DJANGO_DISABLE_CONTACT_EMAIL=1` (as in staging preview), submissions are saved
+with status `disabled` without contacting SMTP.
+
+### Environment variables
+
+- `DJANGO_CONTACT_RECIPIENT_EMAIL` — required recipient address for lead
+  notifications (no hardcoded fallback).
+- `DJANGO_DEFAULT_FROM_EMAIL` — sender address (defaults to
+  `DJANGO_EMAIL_HOST_USER` / `EMAIL_USER`).
+- `DJANGO_EMAIL_BACKEND` — defaults to
+  `django.core.mail.backends.smtp.EmailBackend`.
+- `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`, `DJANGO_EMAIL_USE_TLS`,
+  `DJANGO_EMAIL_USE_SSL`, `DJANGO_EMAIL_TIMEOUT` — SMTP settings (defaulting to
+  `smtp.gmail.com`, `587`, TLS on, SSL off, 10s timeout).
+- `DJANGO_EMAIL_HOST_USER` / `DJANGO_EMAIL_HOST_PASSWORD` — SMTP credentials
+  (falls back to legacy `EMAIL_USER` / `EMAIL_PASS` for compatibility).
+- `DJANGO_DISABLE_CONTACT_EMAIL=1` — disables SMTP delivery and records
+  submissions as `disabled`.
+- `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs or CIDRs (default
+  `127.0.0.1,::1`) allowed to supply `X-Forwarded-For`. Ensure your reverse
+  proxy appends the real client IP so rate limiting neither allows header
+  spoofing nor triggers proxy-wide lockouts.
+
+### Monitoring and recovery
+
+- **Logs**: The `ini_app.contact` logger records only `submission_id`,
+  `stage` (`configuration`, `construction`, `delivery`, `status_update`),
+  `outcome`, and `exception_class` (never visitor PII or raw exception text).
+- **Admin inspection**: Open **Contact submissions** in Django Admin (read-only)
+  to search leads, filter by status (`pending`, `sent`, `failed`, `disabled`),
+  and inspect inline notification attempt history.
+- **Retrying failed leads**: After resolving an SMTP or configuration issue,
+  select failed submissions in Django Admin and run **Retry failed
+  notifications**. Only superusers or staff with the
+  `ini_app.retry_contact_notification` permission can run this action. Only
+  `failed` submissions are retried, and an atomic status claim prevents
+  duplicate retries.
+
+### Local cache limitations
+
+Contact rate limiting (5 submissions per trusted client IP per 10 minutes) uses
+Django's default `LocMemCache`. Because `LocMemCache` is in-memory and
+per-process, rate-limit counters reset on restart and are not shared across
+multiple Gunicorn workers. Run a single worker or configure a shared cache
+backend (such as Redis or Memcached) if strict cross-worker rate limiting is
+required.
