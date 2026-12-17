@@ -3,11 +3,13 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
 
+from .contact import retry_contact_submission
 from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
 
 
@@ -426,3 +428,195 @@ class SiteFlowsTests(TestCase):
             HTTP_X_FORWARDED_FOR='203.0.113.11',
         )
         self.assertEqual(other_visitor.status_code, 200)
+
+    def _login_admin(self, username, password):
+        login_url = '/admin/login/?next=/admin/'
+        response = self.post_form(
+            login_url,
+            {'username': username, 'password': password, 'next': '/admin/'},
+            form_page=login_url,
+        )
+        self.assertRedirects(response, '/admin/', fetch_redirect_response=False)
+
+    def test_contact_admin_is_readonly_with_search_filter_and_attempt_history(self):
+        sub_failed = ContactSubmission.objects.create(
+            name='Alice Failed',
+            email='alice@example.test',
+            message='Kitchen sink repair needed.',
+            status=ContactSubmission.Status.FAILED,
+        )
+        ContactNotificationAttempt.objects.create(
+            submission=sub_failed,
+            outcome=ContactNotificationAttempt.Outcome.FAILED,
+            stage=ContactNotificationAttempt.Stage.DELIVERY,
+            exception_class='SMTPConnectError',
+        )
+        sub_sent = ContactSubmission.objects.create(
+            name='Bob Sent',
+            email='bob@example.test',
+            message='Bathroom tile quote.',
+            status=ContactSubmission.Status.SENT,
+        )
+
+        self._login_admin('local-admin', 'local-admin-password')
+
+        changelist = self.client.get('/admin/ini_app/contactsubmission/')
+        self.assertContains(changelist, 'Alice Failed')
+        self.assertContains(changelist, 'Bob Sent')
+
+        filtered = self.client.get('/admin/ini_app/contactsubmission/?status__exact=failed')
+        self.assertContains(filtered, 'Alice Failed')
+        self.assertNotContains(filtered, 'Bob Sent')
+
+        searched = self.client.get('/admin/ini_app/contactsubmission/?q=Kitchen')
+        self.assertContains(searched, 'Alice Failed')
+        self.assertNotContains(searched, 'Bob Sent')
+
+        detail = self.client.get(f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/')
+        self.assertEqual(detail.status_code, 200)
+        self.assertContains(detail, 'SMTPConnectError')
+        self.assertContains(detail, 'Kitchen sink repair needed.')
+
+        # Read-only enforcement: add, delete, and edit POST are all forbidden
+        self.assertEqual(self.client.get('/admin/ini_app/contactsubmission/add/').status_code, 403)
+        self.assertEqual(
+            self.client.get(f'/admin/ini_app/contactsubmission/{sub_failed.pk}/delete/').status_code,
+            403,
+        )
+        edit_post = self.post_form(
+            f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/',
+            {'name': 'Modified'},
+            form_page=f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/',
+        )
+        self.assertEqual(edit_post.status_code, 403)
+        sub_failed.refresh_from_db()
+        self.assertEqual(sub_failed.name, 'Alice Failed')
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_admin_retry_requires_permission_and_only_retries_failed(self):
+        viewer = get_user_model().objects.create_user(
+            username='staff-viewer',
+            email='viewer@example.test',
+            password='viewer-password',
+            is_staff=True,
+        )
+        view_perms = Permission.objects.filter(
+            codename__in=['view_contactsubmission', 'view_contactnotificationattempt'],
+        )
+        viewer.user_permissions.add(*view_perms)
+
+        sub_failed = ContactSubmission.objects.create(
+            name='Retry Lead',
+            email='retry@example.test',
+            message='Please retry my failed notification.',
+            status=ContactSubmission.Status.FAILED,
+        )
+        sub_sent = ContactSubmission.objects.create(
+            name='Already Sent',
+            email='sent@example.test',
+            message='Already delivered message.',
+            status=ContactSubmission.Status.SENT,
+        )
+        sub_pending = ContactSubmission.objects.create(
+            name='In Flight',
+            email='pending@example.test',
+            message='Currently pending delivery.',
+            status=ContactSubmission.Status.PENDING,
+        )
+        sub_disabled = ContactSubmission.objects.create(
+            name='Preview Lead',
+            email='disabled@example.test',
+            message='Preview disabled submission.',
+            status=ContactSubmission.Status.DISABLED,
+        )
+
+        # Staff without retry permission cannot see or execute retry action
+        self._login_admin('staff-viewer', 'viewer-password')
+        changelist = self.client.get('/admin/ini_app/contactsubmission/')
+        self.assertEqual(changelist.status_code, 200)
+        self.assertNotContains(changelist, 'retry_failed_notifications')
+
+        unauthorized_retry = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'retry_failed_notifications',
+                '_selected_action': [str(sub_failed.pk)],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertIn(unauthorized_retry.status_code, (200, 302, 403))
+        self.assertEqual(len(mail.outbox), 0)
+        sub_failed.refresh_from_db()
+        self.assertEqual(sub_failed.status, ContactSubmission.Status.FAILED)
+
+        # Grant retry permission and verify failed-only retry works
+        retry_perm = Permission.objects.get(codename='retry_contact_notification')
+        viewer.user_permissions.add(retry_perm)
+
+        changelist = self.client.get('/admin/ini_app/contactsubmission/')
+        self.assertContains(changelist, 'retry_failed_notifications')
+
+        with self.assertLogs('ini_app.contact', level='INFO'):
+            retry_response = self.post_form(
+                '/admin/ini_app/contactsubmission/',
+                {
+                    'action': 'retry_failed_notifications',
+                    '_selected_action': [
+                        str(sub_failed.pk),
+                        str(sub_sent.pk),
+                        str(sub_pending.pk),
+                        str(sub_disabled.pk),
+                    ],
+                },
+                form_page='/admin/ini_app/contactsubmission/',
+            )
+        self.assertEqual(retry_response.status_code, 302)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].reply_to, ['retry@example.test'])
+
+        sub_failed.refresh_from_db()
+        sub_sent.refresh_from_db()
+        sub_pending.refresh_from_db()
+        sub_disabled.refresh_from_db()
+        self.assertEqual(sub_failed.status, ContactSubmission.Status.SENT)
+        self.assertEqual(sub_failed.notification_attempts.count(), 1)
+        self.assertEqual(sub_sent.status, ContactSubmission.Status.SENT)
+        self.assertEqual(sub_pending.status, ContactSubmission.Status.PENDING)
+        self.assertEqual(sub_disabled.status, ContactSubmission.Status.DISABLED)
+
+        # Re-running retry on already-sent or in-flight submission sends no duplicate
+        self.assertIsNone(retry_contact_submission(sub_failed))
+        self.assertIsNone(retry_contact_submission(sub_pending))
+        self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=True,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_contact_admin_retry_does_not_send_when_email_disabled(self):
+        sub_failed = ContactSubmission.objects.create(
+            name='Disabled Retry',
+            email='disabled-retry@example.test',
+            message='Should stay failed when email disabled.',
+            status=ContactSubmission.Status.FAILED,
+        )
+        self._login_admin('local-admin', 'local-admin-password')
+        response = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'retry_failed_notifications',
+                '_selected_action': [str(sub_failed.pk)],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(len(mail.outbox), 0)
+        sub_failed.refresh_from_db()
+        self.assertEqual(sub_failed.status, ContactSubmission.Status.FAILED)

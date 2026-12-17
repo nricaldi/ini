@@ -253,3 +253,18 @@ def notify_contact_submission(submission):
         outcome=Outcome.SENT,
     )
     return Outcome.SENT
+
+
+def retry_contact_submission(submission):
+    if settings.DISABLE_CONTACT_EMAIL:
+        return None
+
+    claimed = ContactSubmission.objects.filter(
+        pk=submission.pk,
+        status=ContactSubmission.Status.FAILED,
+    ).update(status=ContactSubmission.Status.PENDING)
+    if not claimed:
+        return None
+
+    submission.refresh_from_db()
+    return notify_contact_submission(submission)
