@@ -1,3 +1,4 @@
+from datetime import timedelta
 import smtplib
 from unittest.mock import patch
 
@@ -8,8 +9,9 @@ from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 
-from .contact import retry_contact_submission
+from .contact import recover_stale_pending_submission, retry_contact_submission
 from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
 
 
@@ -353,21 +355,24 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(att3.exception_class, '')
         self.assertIn('stage=delivery', '\n'.join(logs.output))
 
-        # 4. Status update failure after delivery still returns empty 200 and logs safely
+        # 4. Status update failure after delivery still returns empty 200 and logs
+        # both the actual delivery outcome and the status update failure safely.
         with patch.object(
             ContactNotificationAttempt.objects,
             'create',
             side_effect=DatabaseError('status db leak user4@example.test'),
         ):
-            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+            with self.assertLogs('ini_app.contact', level='INFO') as logs:
                 response = self.post_form(
                     '/send_mail',
                     {'name': 'User Four', 'email': 'user4@example.test', 'message': 'Status update failure test.'},
                 )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
-        self.assertTrue(ContactSubmission.objects.filter(email='user4@example.test').exists())
+        sub4 = ContactSubmission.objects.get(email='user4@example.test')
+        self.assertEqual(sub4.status, ContactSubmission.Status.PENDING)
         joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={sub4.pk} stage=delivery outcome=sent', joined_logs)
         self.assertIn('stage=status_update', joined_logs)
         self.assertIn('exception_class=DatabaseError', joined_logs)
         self.assertNotIn('status db leak', joined_logs)
@@ -674,3 +679,257 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(len(mail.outbox), 0)
         sub_failed.refresh_from_db()
         self.assertEqual(sub_failed.status, ContactSubmission.Status.FAILED)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_delivery_failure_plus_db_write_failure_logs_both_and_recovers_after_stale_threshold(self):
+        # Delivery fails AND status persistence fails -> submission remains pending,
+        # but both the actual delivery failure and status_update failure are logged.
+        with patch.object(
+            mail.EmailMessage,
+            'send',
+            side_effect=smtplib.SMTPConnectError(421, b'smtp down secret'),
+        ), patch.object(
+            ContactNotificationAttempt.objects,
+            'create',
+            side_effect=DatabaseError('db locked secret'),
+        ):
+            with self.assertLogs('ini_app.contact', level='INFO') as logs:
+                response = self.post_form(
+                    '/send_mail',
+                    {
+                        'name': 'Stuck Lead',
+                        'email': 'stuck@example.test',
+                        'message': 'Delivery and DB status write both failed.',
+                    },
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(mail.outbox), 0)
+
+        submission = ContactSubmission.objects.get(email='stuck@example.test')
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(
+            f'submission_id={submission.pk} stage=delivery outcome=failed exception_class=SMTPConnectError',
+            joined_logs,
+        )
+        self.assertIn(
+            f'submission_id={submission.pk} stage=status_update outcome=failed exception_class=DatabaseError',
+            joined_logs,
+        )
+        self.assertNotIn('smtp down secret', joined_logs)
+        self.assertNotIn('db locked secret', joined_logs)
+        self.assertNotIn('stuck@example.test', joined_logs)
+
+        # Fresh pending submission (< 15 min) is protected from recovery.
+        self.assertFalse(recover_stale_pending_submission(submission))
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+
+        # Age the pending submission past 15 minutes and create a fresh pending sibling.
+        stale_time = timezone.now() - timedelta(minutes=16)
+        ContactSubmission.objects.filter(pk=submission.pk).update(updated_at=stale_time)
+        fresh_pending = ContactSubmission.objects.create(
+            name='Fresh Pending',
+            email='fresh@example.test',
+            message='Just submitted, still in flight.',
+            status=ContactSubmission.Status.PENDING,
+        )
+        sent_sub = ContactSubmission.objects.create(
+            name='Already Sent',
+            email='alreadysent@example.test',
+            message='Already delivered.',
+            status=ContactSubmission.Status.SENT,
+        )
+
+        # Staff without retry permission cannot see or run stale-pending recovery.
+        viewer = get_user_model().objects.create_user(
+            username='recovery-viewer',
+            email='rviewer@example.test',
+            password='viewer-password',
+            is_staff=True,
+        )
+        view_perms = Permission.objects.filter(
+            codename__in=['view_contactsubmission', 'view_contactnotificationattempt'],
+        )
+        viewer.user_permissions.add(*view_perms)
+        self._login_admin('recovery-viewer', 'viewer-password')
+
+        changelist = self.client.get('/admin/ini_app/contactsubmission/')
+        self.assertNotContains(changelist, 'mark_stale_pending_failed')
+        unauthorized = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'mark_stale_pending_failed',
+                'confirm_recovery': 'yes',
+                'verified_no_delivery': '1',
+                '_selected_action': [str(submission.pk)],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertIn(unauthorized.status_code, (200, 302, 403))
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+
+        # Grant retry permission and run manual stale-pending recovery.
+        viewer.user_permissions.add(Permission.objects.get(codename='retry_contact_notification'))
+        changelist = self.client.get('/admin/ini_app/contactsubmission/')
+        self.assertContains(changelist, 'mark_stale_pending_failed')
+
+        # Step 1: Initial action renders confirmation page with duplicate warning
+        # and does not mutate status or send email.
+        confirm_page = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'mark_stale_pending_failed',
+                '_selected_action': [
+                    str(submission.pk),
+                    str(fresh_pending.pk),
+                    str(sent_sub.pk),
+                ],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertEqual(confirm_page.status_code, 200)
+        self.assertContains(confirm_page, 'Duplicate notification warning')
+        self.assertContains(confirm_page, 'Stuck Lead')
+        self.assertNotContains(confirm_page, 'Fresh Pending')
+        self.assertEqual(len(mail.outbox), 0)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+
+        # Step 2: Submitting confirmation without checking operator verification is rejected.
+        unverified = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'mark_stale_pending_failed',
+                'confirm_recovery': 'yes',
+                '_selected_action': [str(submission.pk), str(fresh_pending.pk)],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertEqual(unverified.status_code, 200)
+        self.assertContains(unverified, 'errornote')
+        self.assertEqual(len(mail.outbox), 0)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+
+        # Step 3: Confirmed + verified recovery marks only stale pending as failed,
+        # protects fresh pending, and sends no email automatically.
+        with self.assertLogs('ini_app.contact', level='ERROR') as recovery_logs:
+            confirmed = self.post_form(
+                '/admin/ini_app/contactsubmission/',
+                {
+                    'action': 'mark_stale_pending_failed',
+                    'confirm_recovery': 'yes',
+                    'verified_no_delivery': '1',
+                    '_selected_action': [
+                        str(submission.pk),
+                        str(fresh_pending.pk),
+                        str(sent_sub.pk),
+                    ],
+                },
+                form_page='/admin/ini_app/contactsubmission/',
+            )
+        self.assertEqual(confirmed.status_code, 302)
+        self.assertEqual(len(mail.outbox), 0)
+        submission.refresh_from_db()
+        fresh_pending.refresh_from_db()
+        sent_sub.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
+        self.assertEqual(fresh_pending.status, ContactSubmission.Status.PENDING)
+        self.assertEqual(sent_sub.status, ContactSubmission.Status.SENT)
+        self.assertIn('StalePendingRecovery', '\n'.join(recovery_logs.output))
+        attempt = submission.notification_attempts.get()
+        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.STATUS_UPDATE)
+        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.FAILED)
+        self.assertEqual(attempt.exception_class, 'StalePendingRecovery')
+
+        # Step 4: Failed-only retry now delivers the recovered submission.
+        with self.assertLogs('ini_app.contact', level='INFO'):
+            retry_response = self.post_form(
+                '/admin/ini_app/contactsubmission/',
+                {
+                    'action': 'retry_failed_notifications',
+                    '_selected_action': [str(submission.pk), str(fresh_pending.pk)],
+                },
+                form_page='/admin/ini_app/contactsubmission/',
+            )
+        self.assertEqual(retry_response.status_code, 302)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].reply_to, ['stuck@example.test'])
+        submission.refresh_from_db()
+        fresh_pending.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.SENT)
+        self.assertEqual(fresh_pending.status, ContactSubmission.Status.PENDING)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+        DEFAULT_FROM_EMAIL='noreply@example.test',
+        CONTACT_RECIPIENT_EMAIL='leads@example.test',
+    )
+    def test_retry_claim_updates_updated_at_and_interrupted_claim_recovers_only_after_stale_threshold(self):
+        old_time = timezone.now() - timedelta(hours=2)
+        submission = ContactSubmission.objects.create(
+            name='Interrupted Retry',
+            email='interrupted@example.test',
+            message='Worker will be interrupted after claiming retry.',
+            status=ContactSubmission.Status.FAILED,
+        )
+        ContactSubmission.objects.filter(pk=submission.pk).update(updated_at=old_time)
+        submission.refresh_from_db()
+
+        before_claim = timezone.now()
+        with patch(
+            'ini_app.contact.notify_contact_submission',
+            side_effect=RuntimeError('simulated worker interruption'),
+        ):
+            with self.assertRaises(RuntimeError):
+                retry_contact_submission(submission)
+
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+        self.assertGreaterEqual(submission.updated_at, before_claim)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # Immediately after claim interruption, updated_at is fresh so recovery is blocked
+        # and failed-only retry skips it.
+        self.assertFalse(recover_stale_pending_submission(submission))
+        self.assertIsNone(retry_contact_submission(submission))
+
+        # Selecting only fresh pending in admin does not open confirmation or mutate status.
+        self._login_admin('local-admin', 'local-admin-password')
+        fresh_only_response = self.post_form(
+            '/admin/ini_app/contactsubmission/',
+            {
+                'action': 'mark_stale_pending_failed',
+                '_selected_action': [str(submission.pk)],
+            },
+            form_page='/admin/ini_app/contactsubmission/',
+        )
+        self.assertEqual(fresh_only_response.status_code, 302)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
+
+        # After 15+ minutes pass, manual recovery transitions it to failed (no email sent),
+        # and then retry succeeds.
+        ContactSubmission.objects.filter(pk=submission.pk).update(
+            updated_at=timezone.now() - timedelta(minutes=16),
+        )
+        submission.refresh_from_db()
+        with self.assertLogs('ini_app.contact', level='ERROR'):
+            self.assertTrue(recover_stale_pending_submission(submission))
+        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
+        self.assertEqual(len(mail.outbox), 0)
+
+        with self.assertLogs('ini_app.contact', level='INFO'):
+            outcome = retry_contact_submission(submission)
+        self.assertEqual(outcome, ContactNotificationAttempt.Outcome.SENT)
+        self.assertEqual(len(mail.outbox), 1)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, ContactSubmission.Status.SENT)

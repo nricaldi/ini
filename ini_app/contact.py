@@ -1,3 +1,4 @@
+from datetime import timedelta
 import ipaddress
 import logging
 
@@ -5,6 +6,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.core.mail import EmailMessage
 from django.db import transaction
+from django.utils import timezone
 
 from .models import ContactNotificationAttempt, ContactSubmission
 
@@ -159,31 +161,31 @@ def notify_contact_submission(submission):
     Stage = ContactNotificationAttempt.Stage
 
     if settings.DISABLE_CONTACT_EMAIL:
+        log_contact_event(
+            submission_id=submission.pk,
+            stage=Stage.CONFIGURATION,
+            outcome=Outcome.DISABLED,
+        )
         _record_outcome(
             submission,
             status=Status.DISABLED,
             outcome=Outcome.DISABLED,
             stage=Stage.CONFIGURATION,
         )
-        log_contact_event(
-            submission_id=submission.pk,
-            stage=Stage.CONFIGURATION,
-            outcome=Outcome.DISABLED,
-        )
         return Outcome.DISABLED
 
     config = _validate_email_configuration()
     if config is None:
+        log_contact_event(
+            submission_id=submission.pk,
+            stage=Stage.CONFIGURATION,
+            outcome=Outcome.FAILED,
+        )
         _record_outcome(
             submission,
             status=Status.FAILED,
             outcome=Outcome.FAILED,
             stage=Stage.CONFIGURATION,
-        )
-        log_contact_event(
-            submission_id=submission.pk,
-            stage=Stage.CONFIGURATION,
-            outcome=Outcome.FAILED,
         )
         return Outcome.FAILED
 
@@ -193,17 +195,17 @@ def notify_contact_submission(submission):
         email_message = _build_contact_email(submission, from_email, recipient)
     except Exception as exc:
         exc_class = type(exc).__name__
+        log_contact_event(
+            submission_id=submission.pk,
+            stage=Stage.CONSTRUCTION,
+            outcome=Outcome.FAILED,
+            exception_class=exc_class,
+        )
         _record_outcome(
             submission,
             status=Status.FAILED,
             outcome=Outcome.FAILED,
             stage=Stage.CONSTRUCTION,
-            exception_class=exc_class,
-        )
-        log_contact_event(
-            submission_id=submission.pk,
-            stage=Stage.CONSTRUCTION,
-            outcome=Outcome.FAILED,
             exception_class=exc_class,
         )
         return Outcome.FAILED
@@ -212,47 +214,84 @@ def notify_contact_submission(submission):
         sent_count = email_message.send(fail_silently=False)
     except Exception as exc:
         exc_class = type(exc).__name__
+        log_contact_event(
+            submission_id=submission.pk,
+            stage=Stage.DELIVERY,
+            outcome=Outcome.FAILED,
+            exception_class=exc_class,
+        )
         _record_outcome(
             submission,
             status=Status.FAILED,
             outcome=Outcome.FAILED,
             stage=Stage.DELIVERY,
-            exception_class=exc_class,
-        )
-        log_contact_event(
-            submission_id=submission.pk,
-            stage=Stage.DELIVERY,
-            outcome=Outcome.FAILED,
             exception_class=exc_class,
         )
         return Outcome.FAILED
 
     if sent_count < 1:
+        log_contact_event(
+            submission_id=submission.pk,
+            stage=Stage.DELIVERY,
+            outcome=Outcome.FAILED,
+        )
         _record_outcome(
             submission,
             status=Status.FAILED,
             outcome=Outcome.FAILED,
             stage=Stage.DELIVERY,
         )
-        log_contact_event(
-            submission_id=submission.pk,
-            stage=Stage.DELIVERY,
-            outcome=Outcome.FAILED,
-        )
         return Outcome.FAILED
 
+    log_contact_event(
+        submission_id=submission.pk,
+        stage=Stage.DELIVERY,
+        outcome=Outcome.SENT,
+    )
     _record_outcome(
         submission,
         status=Status.SENT,
         outcome=Outcome.SENT,
         stage=Stage.DELIVERY,
     )
+    return Outcome.SENT
+
+
+def get_stale_pending_cutoff(now=None):
+    stale_minutes = getattr(settings, 'CONTACT_STALE_PENDING_MINUTES', 15)
+    return (now or timezone.now()) - timedelta(minutes=stale_minutes)
+
+
+def recover_stale_pending_submission(submission, *, now=None):
+    current_time = now or timezone.now()
+    cutoff = get_stale_pending_cutoff(current_time)
+
+    with transaction.atomic():
+        updated = ContactSubmission.objects.filter(
+            pk=submission.pk,
+            status=ContactSubmission.Status.PENDING,
+            updated_at__lte=cutoff,
+        ).update(
+            status=ContactSubmission.Status.FAILED,
+            updated_at=current_time,
+        )
+        if not updated:
+            return False
+        ContactNotificationAttempt.objects.create(
+            submission=submission,
+            outcome=ContactNotificationAttempt.Outcome.FAILED,
+            stage=ContactNotificationAttempt.Stage.STATUS_UPDATE,
+            exception_class='StalePendingRecovery',
+        )
+
     log_contact_event(
         submission_id=submission.pk,
-        stage=Stage.DELIVERY,
-        outcome=Outcome.SENT,
+        stage=ContactNotificationAttempt.Stage.STATUS_UPDATE,
+        outcome=ContactNotificationAttempt.Outcome.FAILED,
+        exception_class='StalePendingRecovery',
     )
-    return Outcome.SENT
+    submission.refresh_from_db()
+    return True
 
 
 def retry_contact_submission(submission):
@@ -262,7 +301,10 @@ def retry_contact_submission(submission):
     claimed = ContactSubmission.objects.filter(
         pk=submission.pk,
         status=ContactSubmission.Status.FAILED,
-    ).update(status=ContactSubmission.Status.PENDING)
+    ).update(
+        status=ContactSubmission.Status.PENDING,
+        updated_at=timezone.now(),
+    )
     if not claimed:
         return None
 

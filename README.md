@@ -184,8 +184,20 @@ with status `disabled` without contacting SMTP.
   select failed submissions in Django Admin and run **Retry failed
   notifications**. Only superusers or staff with the
   `ini_app.retry_contact_notification` permission can run this action. Only
-  `failed` submissions are retried, and an atomic status claim prevents
-  duplicate retries.
+  `failed` submissions are retried, and an atomic status claim updates
+  `updated_at` and prevents duplicate retries.
+- **Recovering stale pending leads**: If a worker is interrupted after claiming
+  a submission or a database status write fails after an attempt, a submission
+  can remain `pending`. The `ini_app.contact` logger records the actual
+  delivery result (`stage=delivery`, `outcome=sent` or `outcome=failed`) before
+  persisting status so you can verify what happened. Once a `pending`
+  submission is older than 15 minutes (`updated_at`), an operator with
+  `ini_app.retry_contact_notification` can select it in Django Admin and run
+  **Mark stale pending submissions as failed (15+ min)**. The confirmation
+  screen warns about duplicate emails and requires explicit verification that
+  you checked the recipient inbox and `ini_app.contact` logs first. Recovery
+  never sends email automatically and skips fresh `pending` submissions; run
+  **Retry failed notifications** afterward if delivery is still needed.
 
 ### Local cache limitations
 
