@@ -123,9 +123,12 @@ jobs:
             -f compose.yaml -f compose.preview.yaml config --format json |
             jq -e --arg state_dir "$state_dir" '
               .services.web as $web |
+              .services.proxy as $proxy |
               ($web.ports // [] | length == 0) and
               ($web.networks | keys == ["app"]) and
               .networks.app.internal and
+              ($proxy.networks.app.ipv4_address | type == "string" and length > 0) and
+              ($web.environment.DJANGO_TRUSTED_PROXIES == $proxy.networks.app.ipv4_address) and
               ($web.volumes | length == 1 and .[0].source == $state_dir) and
               ($web.environment | has("EMAIL_USER") or has("EMAIL_PASS") | not)
             ' > /dev/null

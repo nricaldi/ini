@@ -429,6 +429,60 @@ class SiteFlowsTests(TestCase):
         )
         self.assertEqual(other_visitor.status_code, 200)
 
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=True,
+        CONTACT_TRUSTED_PROXIES=['172.30.250.2'],
+    )
+    def test_contact_rate_limit_explicit_proxy_ip_isolates_visitors_and_rejects_other_peers(self):
+        valid = {
+            'name': 'Preview Visitor',
+            'email': 'visitor@example.test',
+            'message': 'Checking explicit proxy rate limit.',
+        }
+
+        # Requests through the configured Caddy-only IP use distinct visitor buckets
+        # and resist spoofed left-side X-Forwarded-For hops.
+        for i in range(5):
+            response = self.post_form(
+                '/send_mail',
+                valid,
+                REMOTE_ADDR='172.30.250.2',
+                HTTP_X_FORWARDED_FOR=f'198.51.100.{i}, 203.0.113.20',
+            )
+            self.assertEqual(response.status_code, 200)
+        blocked = self.post_form(
+            '/send_mail',
+            valid,
+            REMOTE_ADDR='172.30.250.2',
+            HTTP_X_FORWARDED_FOR='198.51.100.99, 203.0.113.20',
+        )
+        self.assertEqual(blocked.status_code, 429)
+
+        second_visitor = self.post_form(
+            '/send_mail',
+            valid,
+            REMOTE_ADDR='172.30.250.2',
+            HTTP_X_FORWARDED_FOR='203.0.113.21',
+        )
+        self.assertEqual(second_visitor.status_code, 200)
+
+        # Another peer even in the same /28 subnet is untrusted and cannot spoof XFF.
+        for i in range(5):
+            response = self.post_form(
+                '/send_mail',
+                valid,
+                REMOTE_ADDR='172.30.250.9',
+                HTTP_X_FORWARDED_FOR=f'203.0.113.{30 + i}',
+            )
+            self.assertEqual(response.status_code, 200)
+        blocked_same_subnet = self.post_form(
+            '/send_mail',
+            valid,
+            REMOTE_ADDR='172.30.250.9',
+            HTTP_X_FORWARDED_FOR='203.0.113.99',
+        )
+        self.assertEqual(blocked_same_subnet.status_code, 429)
+
     def _login_admin(self, username, password):
         login_url = '/admin/login/?next=/admin/'
         response = self.post_form(

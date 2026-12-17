@@ -70,8 +70,14 @@ Start with empty state. Migrations create a fresh SQLite database. Use an
 admin account unique to the preview and add only synthetic reviews and
 uploads. The application handles contact submissions without connecting to
 SMTP. The app container uses an internal network, and only the proxy publishes
-ports. Caddy requires the preview login for Django, static assets, and uploads.
-Django admin has its own sign-in behind that login.
+ports. Caddy gets a dedicated static address on the internal `app` network
+(`PREVIEW_PROXY_IP`, default `172.30.250.2`), and `web` sets
+`DJANGO_TRUSTED_PROXIES` to that Caddy-only IP so per-visitor contact rate
+limiting works without trusting a broad subnet. Override `PREVIEW_APP_SUBNET`,
+`PREVIEW_APP_IP_RANGE`, `PREVIEW_APP_GATEWAY`, and `PREVIEW_PROXY_IP` in
+`.env.preview` only if `172.30.250.0/28` conflicts with an existing network on
+the host. Caddy requires the preview login for Django, static assets, and
+uploads. Django admin has its own sign-in behind that login.
 
 ## Deploy and verify
 

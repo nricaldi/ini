@@ -81,7 +81,11 @@ the checkout's `.env`:
   `DJANGO_EMAIL_USE_TLS`, `DJANGO_EMAIL_USE_SSL`, `DJANGO_EMAIL_TIMEOUT`, and
   `DJANGO_EMAIL_BACKEND`.
 - `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs/CIDRs (defaults to
-  `127.0.0.1,::1`) trusted for `X-Forwarded-For` client IP resolution.
+  `127.0.0.1,::1`) trusted for `X-Forwarded-For` client IP resolution. When
+  running `compose.yaml` behind a reverse proxy on the Docker host, Django sees
+  the Compose bridge gateway IP as `REMOTE_ADDR` instead of `127.0.0.1`; set
+  `DJANGO_TRUSTED_PROXIES` to that exact gateway IP (see [Environment
+  variables](#environment-variables) below).
 
 Keep `.env` private. Restore the database as `db.sqlite3` and the uploads
 under `media/` inside the state directory.
@@ -151,7 +155,22 @@ with status `disabled` without contacting SMTP.
 - `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs or CIDRs (default
   `127.0.0.1,::1`) allowed to supply `X-Forwarded-For`. Ensure your reverse
   proxy appends the real client IP so rate limiting neither allows header
-  spoofing nor triggers proxy-wide lockouts.
+  spoofing nor triggers proxy-wide lockouts:
+  - **Native host proxy** (such as staging with Gunicorn on `127.0.0.1:18000`
+    behind host Apache): the default `127.0.0.1,::1` matches the loopback peer.
+  - **Docker Compose behind a host reverse proxy** (`compose.yaml`): because
+    Docker forwards host loopback traffic (`127.0.0.1:${APP_PORT:-8000}:8000`)
+    across the bridge, the container sees the Compose network gateway IP (for
+    example `172.18.0.1`), not `127.0.0.1`. Find the gateway with
+    `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`
+    and set `DJANGO_TRUSTED_PROXIES` to that single IP. For safety, keep the
+    published port bound to `127.0.0.1`, never trust broad private ranges (such
+    as `172.16.0.0/12` or `0.0.0.0/0`), and ensure the host reverse proxy
+    overwrites or appends `X-Forwarded-For` with the real client IP.
+  - **Compose HTTPS preview** (`compose.preview.yaml`): Caddy is assigned a
+    dedicated static IP on the internal `app` network (`PREVIEW_PROXY_IP`,
+    default `172.30.250.2`) and `web` automatically sets
+    `DJANGO_TRUSTED_PROXIES` to that Caddy-only address.
 
 ### Monitoring and recovery
 
