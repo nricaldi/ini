@@ -174,3 +174,17 @@ CONTACT_RECIPIENT_EMAIL = os.environ.get(
     'DJANGO_CONTACT_RECIPIENT_EMAIL',
     '',
 ).strip()
+
+# Preserve backend acceptance evidence even if the subsequent database write fails.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'contact_stderr': {'class': 'logging.StreamHandler'}},
+    'loggers': {
+        'ini_app.contact': {
+            'handlers': ['contact_stderr'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}

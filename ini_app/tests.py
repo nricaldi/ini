@@ -1,3 +1,4 @@
+import logging
 from datetime import timedelta
 import smtplib
 from unittest.mock import patch
@@ -22,6 +23,11 @@ from .models import ContactNotificationAttempt, ContactSubmission, Image, Testim
     SESSION_COOKIE_SECURE=True,
 )
 class SiteFlowsTests(TestCase):
+    def test_contact_outcomes_are_visible_without_assertlogs_overrides(self):
+        logger = logging.getLogger("ini_app.contact")
+        self.assertTrue(logger.isEnabledFor(logging.INFO))
+        self.assertTrue(logger.hasHandlers())
+
     @classmethod
     def setUpTestData(cls):
         cls.image = Image.objects.create(
