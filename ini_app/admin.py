@@ -1,17 +1,12 @@
 from django.contrib import admin
 
-from .models import ContactSubmission, Image, Testimonial
+from .models import ContactSubmission, Testimonial
 
 admin.site.site_header = 'INI Services'
 
 
 class TestimonialAdmin(admin.ModelAdmin):
     list_display = ('name', 'rating')
-    list_filter = ('created_at',)
-
-
-class ImageAdmin(admin.ModelAdmin):
-    list_display = ('name', 'img')
     list_filter = ('created_at',)
 
 
@@ -34,5 +29,4 @@ class ContactSubmissionAdmin(admin.ModelAdmin):
 
 
 admin.site.register(Testimonial, TestimonialAdmin)
-admin.site.register(Image, ImageAdmin)
 admin.site.register(ContactSubmission, ContactSubmissionAdmin)

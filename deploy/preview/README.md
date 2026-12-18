@@ -99,9 +99,8 @@ preview logs --tail=50 proxy web
    `/admin/`, `/static/style/index.css`, and a known synthetic `/media/` file
    all prompt for the preview password. Cancel the prompt and confirm no
    content is shown.
-2. Sign in with the preview credentials. Confirm home, gallery, CSS, and the
-   admin sign-in render. Sign in to Django admin, add a synthetic gallery
-   image, and check that the gallery loads the uploaded image. Submit the
+2. Sign in with the preview credentials. Confirm home, gallery (including the
+   static gallery images), CSS, and the admin sign-in render. Submit the
    contact form with synthetic details and confirm its success state.
 3. Turn off Wi-Fi on the phone and repeat the HTTPS and preview sign-in checks
    over mobile data. Confirm that `preview ps` lists published ports only for

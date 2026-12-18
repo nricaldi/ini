@@ -1,15 +1,19 @@
 import json
 import logging
+from pathlib import Path
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth import get_user_model
+from django.contrib.staticfiles import finders
 from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
 from requests import Response, Timeout
 
+from .gallery import GALLERY_IMAGES
 from .models import ContactSubmission, Image, Testimonial
 
 
@@ -28,10 +32,10 @@ class SiteFlowsTests(TestCase):
 
     @classmethod
     def setUpTestData(cls):
-        cls.image = Image.objects.create(
-            name='Kitchen renovation',
-            img='gallery/kitchen.jpg',
-            description='New cabinets and flooring',
+        cls.legacy_image = Image.objects.create(
+            name='Legacy DB image',
+            img='gallery/legacy.jpg',
+            description='Should not appear in the static gallery',
         )
         get_user_model().objects.create_superuser(
             'local-admin', 'admin@example.test', 'local-admin-password',
@@ -98,12 +102,51 @@ class SiteFlowsTests(TestCase):
         self.assertIn('error', post_response.json())
         self.assertEqual(Testimonial.objects.count(), 0)
 
-    def test_gallery_renders_stored_media_path(self):
-        response = self.client.get('/gallery')
+    def test_gallery_renders_all_nine_static_images_in_order_without_db_queries(self):
+        self.assertEqual(len(GALLERY_IMAGES), 9)
+        self.assertEqual(len({item.static_path for item in GALLERY_IMAGES}), 9)
+
+        for item in GALLERY_IMAGES:
+            resolved = finders.find(item.static_path)
+            self.assertIsNotNone(resolved, f'Missing static gallery asset: {item.static_path}')
+            header = Path(resolved).read_bytes()[:12]
+            self.assertEqual(header[:4], b'RIFF', f'Expected WebP RIFF header for {item.static_path}')
+            self.assertEqual(header[8:12], b'WEBP', f'Expected WebP signature for {item.static_path}')
+            self.assertTrue(item.title)
+            self.assertTrue(item.alt)
+            self.assertTrue(item.description)
+            self.assertGreater(item.width, 0)
+            self.assertGreater(item.height, 0)
+
+        with self.assertNumQueries(0):
+            response = self.client.get('/gallery')
+
+        self.assertEqual(response.status_code, 200)
         self.assertContains(response, '<title>INI Gallery</title>')
-        self.assertContains(response, 'src="/media/gallery/kitchen.jpg"')
-        self.assertContains(response, self.image.name)
-        self.assertContains(response, self.image.description)
+        self.assertContains(response, '/static/style/gallery.css')
+        self.assertEqual(list(response.context['all_images']), list(GALLERY_IMAGES))
+
+        html = response.content.decode()
+        self.assertEqual(html.count('<div class="wrapper">'), 9)
+        self.assertNotIn('/media/', html)
+        self.assertNotIn('amazonaws', html)
+        self.assertNotIn(self.legacy_image.name, html)
+        self.assertNotIn(self.legacy_image.description, html)
+
+        previous_pos = -1
+        for index, item in enumerate(GALLERY_IMAGES, start=1):
+            expected_src = f'src="/static/{item.static_path}"'
+            pos = html.find(expected_src)
+            self.assertGreater(
+                pos,
+                previous_pos,
+                f'Expected gallery item {index} ({item.static_path}) to render in order',
+            )
+            previous_pos = pos
+            self.assertIn(f'alt="{item.alt}"', html)
+            self.assertIn(f'width="{item.width}" height="{item.height}"', html)
+            self.assertIn(f'<h2>{item.title}</h2>', html)
+            self.assertIn(f'<p>{item.description}</p>', html)
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=True,
@@ -173,10 +216,13 @@ class SiteFlowsTests(TestCase):
 
     def test_admin_login_and_changelists(self):
         review = Testimonial.objects.create(name='Admin review', rating=5, message='Great job')
+        self.assertFalse(admin.site.is_registered(Image))
         self.assertRedirects(self.client.get('/admin/'), '/admin/login/?next=/admin/', fetch_redirect_response=False)
         self._login_admin('local-admin', 'local-admin-password')
+        admin_index = self.client.get('/admin/')
+        self.assertNotContains(admin_index, '/admin/ini_app/image/')
+        self.assertEqual(self.client.get('/admin/ini_app/image/').status_code, 404)
         self.assertContains(self.client.get('/admin/ini_app/testimonial/'), review.name)
-        self.assertContains(self.client.get('/admin/ini_app/image/'), self.image.name)
 
         add_response = self.post_form(
             '/admin/ini_app/testimonial/add/',

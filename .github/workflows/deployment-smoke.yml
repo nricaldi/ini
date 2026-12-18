@@ -57,6 +57,8 @@ jobs:
           }
           check_route / '<title>INI Services</title>'
           check_route /gallery '<title>INI Gallery</title>'
+          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$APP_STATE_DIR/response.html"
+          grep -Fq '/static/img/gallery/09-closet-shelves.webp' "$APP_STATE_DIR/response.html"
           admin_redirect="$(curl --fail --silent --show-error --max-time 5 \
             --output /dev/null --write-out '%{http_code} %{redirect_url}' "$base_url/admin/")"
           test "$admin_redirect" = "302 $base_url/admin/login/?next=/admin/"
@@ -67,6 +69,10 @@ jobs:
           # The deployment proxy serves this directory directly.
           cmp ini_app/static/style/index.css "$APP_STATE_DIR/staticfiles/style/index.css"
           cmp ini_app/static/style/gallery.css "$APP_STATE_DIR/staticfiles/style/gallery.css"
+          for asset in ini_app/static/img/gallery/*.webp; do
+            cmp "$asset" "$APP_STATE_DIR/staticfiles/img/gallery/$(basename "$asset")"
+          done
+          test "$(ls -1 "$APP_STATE_DIR/staticfiles/img/gallery"/*.webp | wc -l)" -eq 9
           test -s "$APP_STATE_DIR/staticfiles/admin/css/base.css"
 
       - name: Show Compose diagnostics
@@ -166,7 +172,7 @@ jobs:
             https://localhost/ -o "$body"
           grep -Fq '<title>INI Services</title>' "$body"
 
-          for route in / /gallery /admin/ /static/style/index.css /media/sample.txt /send_mail; do
+          for route in / /gallery /admin/ /static/style/index.css /static/img/gallery/01-powerwash-exterior.webp /media/sample.txt /send_mail; do
             status="$(curl -sS --max-time 5 --cacert "$ca_cert" \
               -o /dev/null -w '%{http_code}' "https://localhost$route")"
             test "$status" = 401
@@ -178,6 +184,9 @@ jobs:
           }
           check_route /gallery
           grep -Fq '<title>INI Gallery</title>' "$body"
+          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
+          check_route /static/img/gallery/01-powerwash-exterior.webp
+          cmp ini_app/static/img/gallery/01-powerwash-exterior.webp "$body"
           check_route '/admin/login/?next=/admin/'
           grep -Fq 'id="id_username"' "$body"
           check_route /static/style/index.css

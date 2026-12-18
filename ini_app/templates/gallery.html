@@ -17,9 +17,9 @@
         <div class="img-grid">
             {% for image in all_images %}
                 <div class="wrapper">
-                    <img src="{{ image.img.url }}" alt="{{ image.name }}">
+                    <img src="{% static image.static_path %}" alt="{{ image.alt }}" width="{{ image.width }}" height="{{ image.height }}"{% if forloop.counter > 3 %} loading="lazy"{% endif %} decoding="async">
                     <div class="overlay">
-                        <h2>{{ image.name }}</h2>
+                        <h2>{{ image.title }}</h2>
                         <p>{{ image.description }}</p>
                     </div>
                 </div>
