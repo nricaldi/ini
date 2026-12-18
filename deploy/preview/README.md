@@ -69,7 +69,7 @@ hash, and Django secret out of Git and shell history.
 Start with empty state. Migrations create a fresh SQLite database. Use an
 admin account unique to the preview and add only synthetic reviews and
 uploads. The application handles contact submissions without connecting to
-SMTP. The app container uses an internal network, and only the proxy publishes
+Resend. The app container uses an internal network, and only the proxy publishes
 ports. Caddy gets a dedicated static address on the internal `app` network
 (`PREVIEW_PROXY_IP`, default `172.30.250.2`), and `web` sets
 `DJANGO_TRUSTED_PROXIES` to that Caddy-only IP so per-visitor contact rate

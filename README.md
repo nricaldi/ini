@@ -1,6 +1,6 @@
 # INI Services
 
-The site uses Django 5.2 LTS templates, SQLite, and Gmail SMTP. Use Docker
+The site uses Django 5.2 LTS templates, SQLite, and Resend via Django Anymail. Use Docker
 Compose for local development and CI.
 
 ## Local development
@@ -18,8 +18,8 @@ docker compose run --rm --service-ports web python manage.py runserver 0.0.0.0:8
 
 Open http://localhost:8000. To create a local admin, run
 `docker compose run --rm web python manage.py createsuperuser`. Rebuild the
-image after editing source. Leave `DJANGO_CONTACT_RECIPIENT_EMAIL` and SMTP
-credentials empty (or set `DJANGO_DISABLE_CONTACT_EMAIL=1`) in `.env` unless
+image after editing source. Leave `DJANGO_CONTACT_RECIPIENT_EMAIL` and
+`RESEND_API_KEY` empty (or set `DJANGO_DISABLE_CONTACT_EMAIL=1`) in `.env` unless
 intentionally testing delivery. Contact submissions are saved to SQLite before
 any email notification is attempted.
 
@@ -75,11 +75,8 @@ the checkout's `.env`:
 - `DJANGO_DEBUG=0`, `DJANGO_ALLOWED_HOSTS` (comma-separated public hostnames),
   and a fresh, private `DJANGO_SECRET_KEY`.
 - `DJANGO_CONTACT_RECIPIENT_EMAIL` — destination inbox for contact leads.
-- `DJANGO_EMAIL_HOST_USER` and `DJANGO_EMAIL_HOST_PASSWORD` (or legacy
-  `EMAIL_USER` and `EMAIL_PASS`) — current SMTP credentials, plus optional
-  `DJANGO_DEFAULT_FROM_EMAIL`, `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`,
-  `DJANGO_EMAIL_USE_TLS`, `DJANGO_EMAIL_USE_SSL`, `DJANGO_EMAIL_TIMEOUT`, and
-  `DJANGO_EMAIL_BACKEND`.
+- `DJANGO_DEFAULT_FROM_EMAIL` and `RESEND_API_KEY` for Resend over HTTPS.
+  Follow the setup below before enabling notifications.
 - `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs/CIDRs (defaults to
   `127.0.0.1,::1`) trusted for `X-Forwarded-For` client IP resolution. When
   running `compose.yaml` behind a reverse proxy on the Docker host, Django sees
@@ -135,23 +132,31 @@ email delivery is attempted, and every notification attempt is recorded in
 lead is retained in the database as `failed` and the visitor still receives a
 confirmation response (`Your message has been received.`). When
 `DJANGO_DISABLE_CONTACT_EMAIL=1` (as in staging preview), submissions are saved
-with status `disabled` without contacting SMTP.
+with status `disabled` without contacting Resend.
 
-### Environment variables
+### Resend setup
 
-- `DJANGO_CONTACT_RECIPIENT_EMAIL` — required recipient address for lead
-  notifications (no hardcoded fallback).
-- `DJANGO_DEFAULT_FROM_EMAIL` — sender address (defaults to
-  `DJANGO_EMAIL_HOST_USER` / `EMAIL_USER`).
-- `DJANGO_EMAIL_BACKEND` — defaults to
-  `django.core.mail.backends.smtp.EmailBackend`.
-- `DJANGO_EMAIL_HOST`, `DJANGO_EMAIL_PORT`, `DJANGO_EMAIL_USE_TLS`,
-  `DJANGO_EMAIL_USE_SSL`, `DJANGO_EMAIL_TIMEOUT` — SMTP settings (defaulting to
-  `smtp.gmail.com`, `587`, TLS on, SSL off, 10s timeout).
-- `DJANGO_EMAIL_HOST_USER` / `DJANGO_EMAIL_HOST_PASSWORD` — SMTP credentials
-  (falls back to legacy `EMAIL_USER` / `EMAIL_PASS` for compatibility).
-- `DJANGO_DISABLE_CONTACT_EMAIL=1` — disables SMTP delivery and records
-  submissions as `disabled`.
+1. Verify a dedicated sending domain such as `notifications.iniservices.com`
+   in [Resend](https://resend.com/docs/dashboard/domains/introduction).
+   Publish the DNS records shown by Resend and wait for verification.
+2. Set `DJANGO_DEFAULT_FROM_EMAIL` to an address on that verified domain,
+   for example `contact@notifications.iniservices.com`. Set
+   `DJANGO_CONTACT_RECIPIENT_EMAIL` to the existing destination inbox.
+   The visitor's address goes in `Reply-To`.
+3. Inject a sending-only key scoped to the verified domain as `RESEND_API_KEY`
+   through protected deployment configuration. Keep the key out of Git, build
+   arguments, logs and preview environments. Remove legacy SMTP credentials
+   from the app environment after cutover.
+4. Allow outbound HTTPS to `api.resend.com` on TCP 443. The
+   [Anymail Resend backend](https://anymail.dev/en/stable/esps/resend/)
+   uses `DJANGO_EMAIL_TIMEOUT` (10 seconds by default) for HTTP requests.
+   A successful connectivity check alone cannot verify authenticated sending.
+5. Apply migrations through `0008_resend_acceptance`. Keep
+   `DJANGO_DISABLE_CONTACT_EMAIL=1` in preview. For an authorized live test,
+   check the provider event and the recipient inbox separately.
+
+### Trusted proxies
+
 - `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs or CIDRs (default
   `127.0.0.1,::1`) allowed to supply `X-Forwarded-For`. Ensure your reverse
   proxy appends the real client IP so rate limiting neither allows header
@@ -174,13 +179,18 @@ with status `disabled` without contacting SMTP.
 
 ### Monitoring and recovery
 
+The stored value `sent` means **Accepted by provider**. Look up the attempt's
+provider message ID in Resend to investigate subsequent delivery or bounce
+events. The app does not track inbox delivery. A timeout can leave acceptance
+uncertain, so check provider history before retrying to avoid duplicates.
+
 - **Logs**: The `ini_app.contact` logger records only `submission_id`,
   `stage` (`configuration`, `construction`, `delivery`, `status_update`),
   `outcome`, and `exception_class` (never visitor PII or raw exception text).
 - **Admin inspection**: Open **Contact submissions** in Django Admin (read-only)
   to search leads, filter by status (`pending`, `sent`, `failed`, `disabled`),
   and inspect inline notification attempt history.
-- **Retrying failed leads**: After resolving an SMTP or configuration issue,
+- **Retrying failed leads**: After resolving a provider or configuration issue,
   select failed submissions in Django Admin and run **Retry failed
   notifications**. Only superusers or staff with the
   `ini_app.retry_contact_notification` permission can run this action. Only
@@ -189,13 +199,13 @@ with status `disabled` without contacting SMTP.
 - **Recovering stale pending leads**: If a worker is interrupted after claiming
   a submission or a database status write fails after an attempt, a submission
   can remain `pending`. The `ini_app.contact` logger records the actual
-  delivery result (`stage=delivery`, `outcome=sent` or `outcome=failed`) before
+  API result (`stage=delivery`, `outcome=sent` or `outcome=failed`) before
   persisting status so you can verify what happened. Once a `pending`
   submission is older than 15 minutes (`updated_at`), an operator with
   `ini_app.retry_contact_notification` can select it in Django Admin and run
   **Mark stale pending submissions as failed (15+ min)**. The confirmation
   screen warns about duplicate emails and requires explicit verification that
-  you checked the recipient inbox and `ini_app.contact` logs first. Recovery
+  you checked Resend, the recipient inbox and `ini_app.contact` logs first. Recovery
   never sends email automatically and skips fresh `pending` submissions; run
   **Retry failed notifications** afterward if delivery is still needed.
 
