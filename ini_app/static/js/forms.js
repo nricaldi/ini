@@ -1,16 +1,3 @@
-function validationErrors(data) {
-    const name = data.get('name');
-    const message = data.get('message');
-    const email = data.get('email');
-    if (!name && !message && !email) return ['Form cannot be empty'];
-
-    const errors = [];
-    if (name.length < 2) errors.push('Name must be at least 2 characters');
-    if (email !== null && email.length < 10) errors.push('Invalid Email');
-    if (message.length < 10) errors.push('Message must be at least 10 characters');
-    return errors;
-}
-
 function contactValidationErrors(data) {
     const name = (data.get('name') || '').trim();
     const email = (data.get('email') || '').trim();
@@ -51,8 +38,12 @@ function showFeedback(results, messages, isError = false) {
 function handleForm(formId, resultsId, onSuccess, options = {}) {
     const form = document.getElementById(formId);
     const results = document.getElementById(resultsId);
+    if (!form || !results) return;
+
     const submitButton = form.querySelector('[type="submit"]');
-    const validate = options.validate || validationErrors;
+    if (!submitButton) return;
+
+    const validate = options.validate || (() => []);
     const onHttpError = options.onHttpError;
 
     form.addEventListener('submit', async event => {
@@ -89,7 +80,6 @@ function handleForm(formId, resultsId, onSuccess, options = {}) {
     });
 }
 
-handleForm('review-form', 'review_results', () => window.location.reload());
 handleForm(
     'contact-form',
     'contact_results',

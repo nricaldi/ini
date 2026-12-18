@@ -290,37 +290,7 @@
             {% endfor %}
         </div>
 
-        <div class="review-form">
-            <h2>Leave a review</h2>
-
-            <div id="review_results" aria-live="polite"></div>
-            <form action="/create_review" method="post" id="review-form">
-                {% csrf_token %} 
-                <p class="review-name">
-                    <input type="text" name="name" placeholder="Name" id="review-name"></input>
-                </p>
-
-                <div class="review-rating">
-                    <select name="rating" id="review-rating">
-                        <option value="1">&#9733;&#9734;&#9734;&#9734;&#9734;</option>
-                        <option value="2">&#9733;&#9733;&#9734;&#9734;&#9734;</option>
-                        <option value="3">&#9733;&#9733;&#9733;&#9734;&#9734;</option>
-                        <option value="4">&#9733;&#9733;&#9733;&#9733;&#9734;</option>
-                        <option value="5" selected>&#9733;&#9733;&#9733;&#9733;&#9733;</option>
-                    </select>
-
-                </div>
-
-                <p class="full">
-                    <textarea name="message" rows="5" placeholder="Message" id="review-message"></textarea>
-                </p>
-
-                <p class="button">
-                    <button type="submit" class="btn btn-red">Submit</button>
-                </p> 
-
-            </form>
-        </div>
+        {# Public testimonial submissions are disabled until spam protection and moderation are added. #}
 
     </section>
 
