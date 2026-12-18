@@ -53,22 +53,50 @@ class SiteFlowsTests(TestCase):
             **extra,
         )
 
-    def test_home_shows_three_latest_reviews_after_submission(self):
+    def test_home_renders_existing_testimonials_contact_links_and_footer(self):
         reviews = [
             Testimonial.objects.create(name=f'Customer {i}', rating=i, message=f'Review {i}')
-            for i in range(1, 4)
+            for i in range(1, 5)
         ]
-        response = self.post_form(
-            '/create_review', {'name': 'New customer', 'rating': '5', 'message': 'Excellent work.'},
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b'')
-        new_review = Testimonial.objects.get(name='New customer')
-        self.assertEqual(new_review.rating, 5)
         response = self.client.get('/')
         self.assertContains(response, '<title>INI Services</title>')
-        self.assertContains(response, 'Excellent work.')
-        self.assertEqual(list(response.context['last_three']), [new_review, reviews[2], reviews[1]])
+        self.assertEqual(list(response.context['last_three']), [reviews[3], reviews[2], reviews[1]])
+        self.assertContains(response, 'Review 4')
+        self.assertNotContains(response, 'Review 1')
+
+        # Public testimonial form is hidden while existing testimonials stay visible
+        self.assertNotContains(response, 'id="review-form"')
+        self.assertNotContains(response, 'action="/create_review"')
+        self.assertNotContains(response, 'Leave a review')
+
+        # Three click-to-call links including the second business number
+        html = response.content.decode()
+        self.assertEqual(html.count('href="tel:+1-703-582-9734"'), 2)
+        self.assertEqual(html.count('href="tel:+1-571-778-9227"'), 1)
+        self.assertContains(response, '(703)-582-9734')
+        self.assertContains(response, '(571)-778-9227')
+
+        # Footer copyright and navigation links
+        self.assertContains(response, '&copy; 2020 INI Services All rights reserved')
+        self.assertContains(
+            response,
+            '<p><a href="#">Home</a> | <a href="#about">About</a> | '
+            '<a href="#services">Services</a> | <a href="/gallery">Gallery</a> | '
+            '<a href="#contact">Contact</a></p>',
+        )
+
+    def test_public_testimonial_submission_endpoint_is_disabled(self):
+        get_response = self.client.get('/create_review')
+        self.assertEqual(get_response.status_code, 403)
+        self.assertIn('error', get_response.json())
+
+        post_response = self.post_form(
+            '/create_review',
+            {'name': 'Spammer', 'rating': '5', 'message': 'Unsolicited review.'},
+        )
+        self.assertEqual(post_response.status_code, 403)
+        self.assertIn('error', post_response.json())
+        self.assertEqual(Testimonial.objects.count(), 0)
 
     def test_gallery_renders_stored_media_path(self):
         response = self.client.get('/gallery')
@@ -149,6 +177,14 @@ class SiteFlowsTests(TestCase):
         self._login_admin('local-admin', 'local-admin-password')
         self.assertContains(self.client.get('/admin/ini_app/testimonial/'), review.name)
         self.assertContains(self.client.get('/admin/ini_app/image/'), self.image.name)
+
+        add_response = self.post_form(
+            '/admin/ini_app/testimonial/add/',
+            {'name': 'Verified Client', 'rating': '5', 'message': 'Added via Django admin.'},
+            form_page='/admin/ini_app/testimonial/add/',
+        )
+        self.assertRedirects(add_response, '/admin/ini_app/testimonial/', fetch_redirect_response=False)
+        self.assertTrue(Testimonial.objects.filter(name='Verified Client').exists())
 
     def test_contact_endpoint_requires_post_and_csrf(self):
         self.assertEqual(self.client.get('/send_mail').status_code, 405)
