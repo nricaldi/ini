@@ -19,36 +19,17 @@ function contactValidationErrors(data) {
 
     const errors = [];
     if (name.length < 2) errors.push('Name must be at least 2 characters.');
-    if (name.length > 120) errors.push('Name must be at most 120 characters.');
     if (!email || !email.includes('@')) errors.push('Please enter a valid email address.');
-    if (email.length > 254) errors.push('Email must be at most 254 characters.');
     if (message.length < 10) errors.push('Message must be at least 10 characters.');
-    if (message.length > 5000) errors.push('Message must be at most 5000 characters.');
     return errors;
 }
 
 async function contactErrorMessages(response) {
-    let payload = null;
-    try {
-        payload = await response.json();
-    } catch {
-        payload = null;
-    }
-
-    if (payload && Array.isArray(payload.errors) && payload.errors.length) {
-        return payload.errors;
-    }
-    if (payload && typeof payload.error === 'string' && payload.error) {
-        return [payload.error];
-    }
-    if (response.status === 429) {
-        return ['Too many messages sent. Please wait a few minutes and try again.'];
-    }
+    const payload = await response.json().catch(() => null);
+    if (payload?.errors?.length) return payload.errors;
+    if (payload?.error) return [payload.error];
     if (response.status === 403) {
         return ['Your session expired. Please refresh the page and try again.'];
-    }
-    if (response.status === 400) {
-        return ['Please check your details and try again.'];
     }
     return ['We could not send your message right now. Please try again later.'];
 }

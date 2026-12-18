@@ -8,20 +8,6 @@ from django.core.mail import EmailMessage
 logger = logging.getLogger('ini_app.contact')
 
 
-def _trusted_proxy_networks():
-    networks = []
-    for entry in getattr(settings, 'CONTACT_TRUSTED_PROXIES', ()):
-        try:
-            networks.append(ipaddress.ip_network(entry, strict=False))
-        except ValueError:
-            continue
-    return networks
-
-
-def _is_trusted_proxy(ip_obj, trusted_networks):
-    return any(ip_obj in network for network in trusted_networks)
-
-
 def get_client_ip(request):
     remote_addr = (request.META.get('REMOTE_ADDR') or '').strip()
     if not remote_addr:
@@ -32,14 +18,17 @@ def get_client_ip(request):
     except ValueError:
         return remote_addr
 
-    trusted_networks = _trusted_proxy_networks()
-    if not _is_trusted_proxy(remote_ip, trusted_networks):
+    trusted_networks = []
+    for entry in settings.CONTACT_TRUSTED_PROXIES:
+        try:
+            trusted_networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+
+    if not any(remote_ip in net for net in trusted_networks):
         return str(remote_ip)
 
     forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
-    if not forwarded_for:
-        return str(remote_ip)
-
     for raw_hop in reversed(forwarded_for.split(',')):
         hop = raw_hop.strip()
         if not hop:
@@ -48,17 +37,15 @@ def get_client_ip(request):
             hop_ip = ipaddress.ip_address(hop)
         except ValueError:
             break
-        if not _is_trusted_proxy(hop_ip, trusted_networks):
+        if not any(hop_ip in net for net in trusted_networks):
             return str(hop_ip)
 
     return str(remote_ip)
 
 
 def is_contact_rate_limited(request):
-    client_ip = get_client_ip(request)
-    cache_key = f'contact:rate_limit:{client_ip}'
-    limit = getattr(settings, 'CONTACT_RATE_LIMIT_MAX', 5)
-    window = getattr(settings, 'CONTACT_RATE_LIMIT_WINDOW', 600)
+    cache_key = f'contact:rate_limit:{get_client_ip(request)}'
+    window = settings.CONTACT_RATE_LIMIT_WINDOW
 
     if cache.add(cache_key, 1, timeout=window):
         return False
@@ -70,7 +57,7 @@ def is_contact_rate_limited(request):
             return False
         count = cache.incr(cache_key)
 
-    return count > limit
+    return count > settings.CONTACT_RATE_LIMIT_MAX
 
 
 def log_contact_error(*, submission_id, stage, exception_class=''):
@@ -82,67 +69,42 @@ def log_contact_error(*, submission_id, stage, exception_class=''):
     )
 
 
-def _validate_email_configuration():
-    from_email = (getattr(settings, 'DEFAULT_FROM_EMAIL', '') or '').strip()
-    recipient = (getattr(settings, 'CONTACT_RECIPIENT_EMAIL', '') or '').strip()
-    if not from_email or not recipient:
-        return None
-
-    if settings.EMAIL_BACKEND == 'anymail.backends.resend.EmailBackend':
-        if not settings.ANYMAIL.get('RESEND_API_KEY'):
-            return None
-
-    return from_email, recipient
-
-
-def _build_contact_email(submission, from_email, recipient):
-    body = (
-        f'Name: {submission.name}\n'
-        f'Email: {submission.email}\n'
-        f'Message: {submission.message}'
-    )
-    return EmailMessage(
-        subject='INI SERVICES CONTACT FORM',
-        body=body,
-        from_email=from_email,
-        to=[recipient],
-        reply_to=[submission.email],
-    )
-
-
 def notify_contact_submission(submission):
     if settings.DISABLE_CONTACT_EMAIL:
-        return False
+        return
 
-    config = _validate_email_configuration()
-    if config is None:
-        log_contact_error(submission_id=submission.pk, stage='configuration')
-        return False
-
-    from_email, recipient = config
-
-    try:
-        email_message = _build_contact_email(submission, from_email, recipient)
-    except Exception as exc:
-        log_contact_error(
-            submission_id=submission.pk,
-            stage='construction',
-            exception_class=type(exc).__name__,
+    from_email = settings.DEFAULT_FROM_EMAIL.strip()
+    recipient = settings.CONTACT_RECIPIENT_EMAIL.strip()
+    if (
+        not from_email
+        or not recipient
+        or (
+            settings.EMAIL_BACKEND == 'anymail.backends.resend.EmailBackend'
+            and not settings.ANYMAIL.get('RESEND_API_KEY')
         )
-        return False
+    ):
+        log_contact_error(submission_id=submission.pk, stage='configuration')
+        return
 
     try:
-        sent_count = email_message.send(fail_silently=False)
+        sent_count = EmailMessage(
+            subject='INI SERVICES CONTACT FORM',
+            body=(
+                f'Name: {submission.name}\n'
+                f'Email: {submission.email}\n'
+                f'Message: {submission.message}'
+            ),
+            from_email=from_email,
+            to=[recipient],
+            reply_to=[submission.email],
+        ).send(fail_silently=False)
     except Exception as exc:
         log_contact_error(
             submission_id=submission.pk,
             stage='delivery',
             exception_class=type(exc).__name__,
         )
-        return False
+        return
 
     if sent_count < 1:
         log_contact_error(submission_id=submission.pk, stage='delivery')
-        return False
-
-    return True

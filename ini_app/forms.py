@@ -30,4 +30,3 @@ class ContactForm(forms.Form):
             'max_length': 'Message must be at most 5000 characters.',
         },
     )
-    website = forms.CharField(required=False, max_length=255, strip=True)

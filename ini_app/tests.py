@@ -145,14 +145,8 @@ class SiteFlowsTests(TestCase):
 
     def test_admin_login_and_changelists(self):
         review = Testimonial.objects.create(name='Admin review', rating=5, message='Great job')
-        login_url = '/admin/login/?next=/admin/'
-        self.assertRedirects(self.client.get('/admin/'), login_url, fetch_redirect_response=False)
-        response = self.post_form(
-            login_url,
-            {'username': 'local-admin', 'password': 'local-admin-password', 'next': '/admin/'},
-            form_page=login_url,
-        )
-        self.assertRedirects(response, '/admin/', fetch_redirect_response=False)
+        self.assertRedirects(self.client.get('/admin/'), '/admin/login/?next=/admin/', fetch_redirect_response=False)
+        self._login_admin('local-admin', 'local-admin-password')
         self.assertContains(self.client.get('/admin/ini_app/testimonial/'), review.name)
         self.assertContains(self.client.get('/admin/ini_app/image/'), self.image.name)
 
@@ -277,28 +271,8 @@ class SiteFlowsTests(TestCase):
         DEFAULT_FROM_EMAIL='noreply@example.test',
         CONTACT_RECIPIENT_EMAIL='leads@example.test',
     )
-    def test_contact_construction_delivery_and_zero_send_failures(self):
-        # 1. Construction error
-        with patch(
-            'ini_app.contact._build_contact_email',
-            side_effect=ValueError('raw header leak user1@example.test'),
-        ):
-            with self.assertLogs('ini_app.contact', level='ERROR') as logs:
-                response = self.post_form(
-                    '/send_mail',
-                    {'name': 'User One', 'email': 'user1@example.test', 'message': 'Construction test message.'},
-                )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b'')
-        sub1 = ContactSubmission.objects.get(email='user1@example.test')
-        joined_logs = '\n'.join(logs.output)
-        self.assertIn(f'submission_id={sub1.pk}', joined_logs)
-        self.assertIn('stage=construction', joined_logs)
-        self.assertIn('exception_class=ValueError', joined_logs)
-        self.assertNotIn('raw header leak', joined_logs)
-        self.assertNotIn('user1@example.test', joined_logs)
-
-        # 2. Delivery exception
+    def test_contact_delivery_exception_and_zero_send_failures(self):
+        # 1. Delivery exception
         with patch.object(
             mail.EmailMessage,
             'send',
@@ -319,7 +293,7 @@ class SiteFlowsTests(TestCase):
         self.assertNotIn('private provider error', joined_logs)
         self.assertNotIn('user2@example.test', joined_logs)
 
-        # 3. Zero sends
+        # 2. Zero sends
         with patch.object(mail.EmailMessage, 'send', return_value=0):
             with self.assertLogs('ini_app.contact', level='ERROR') as logs:
                 response = self.post_form(
@@ -337,7 +311,7 @@ class SiteFlowsTests(TestCase):
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=True,
-        CONTACT_TRUSTED_PROXIES=['127.0.0.1', '::1'],
+        CONTACT_TRUSTED_PROXIES=['172.30.250.2'],
     )
     def test_contact_rate_limit_prevents_spoofing_and_proxy_lockout(self):
         valid = {
@@ -346,39 +320,39 @@ class SiteFlowsTests(TestCase):
             'message': 'Requesting an estimate please.',
         }
 
-        # Direct untrusted client cannot spoof X-Forwarded-For to bypass limit.
+        # Untrusted peer (even in the same /28 subnet) cannot spoof X-Forwarded-For.
         for i in range(5):
             response = self.post_form(
                 '/send_mail',
                 valid,
-                REMOTE_ADDR='198.51.100.50',
+                REMOTE_ADDR='172.30.250.9',
                 HTTP_X_FORWARDED_FOR=f'203.0.113.{i}',
             )
             self.assertEqual(response.status_code, 200)
         blocked = self.post_form(
             '/send_mail',
             valid,
-            REMOTE_ADDR='198.51.100.50',
+            REMOTE_ADDR='172.30.250.9',
             HTTP_X_FORWARDED_FOR='203.0.113.99',
         )
         self.assertEqual(blocked.status_code, 429)
         self.assertIn('Retry-After', blocked)
         self.assertIn('error', blocked.json())
 
-        # Behind a trusted proxy, one visitor's limit does not lock out another visitor,
-        # and prepending spoofed XFF hops does not bypass the real client IP's limit.
+        # Behind the configured trusted proxy, spoofed left-side XFF hops do not
+        # bypass the real client's limit, and another visitor is not locked out.
         for i in range(5):
             response = self.post_form(
                 '/send_mail',
                 valid,
-                REMOTE_ADDR='127.0.0.1',
+                REMOTE_ADDR='172.30.250.2',
                 HTTP_X_FORWARDED_FOR=f'198.51.100.{i}, 203.0.113.10',
             )
             self.assertEqual(response.status_code, 200)
         blocked_behind_proxy = self.post_form(
             '/send_mail',
             valid,
-            REMOTE_ADDR='127.0.0.1',
+            REMOTE_ADDR='172.30.250.2',
             HTTP_X_FORWARDED_FOR='198.51.100.99, 203.0.113.10',
         )
         self.assertEqual(blocked_behind_proxy.status_code, 429)
@@ -386,64 +360,10 @@ class SiteFlowsTests(TestCase):
         other_visitor = self.post_form(
             '/send_mail',
             valid,
-            REMOTE_ADDR='127.0.0.1',
+            REMOTE_ADDR='172.30.250.2',
             HTTP_X_FORWARDED_FOR='203.0.113.11',
         )
         self.assertEqual(other_visitor.status_code, 200)
-
-    @override_settings(
-        DISABLE_CONTACT_EMAIL=True,
-        CONTACT_TRUSTED_PROXIES=['172.30.250.2'],
-    )
-    def test_contact_rate_limit_explicit_proxy_ip_isolates_visitors_and_rejects_other_peers(self):
-        valid = {
-            'name': 'Preview Visitor',
-            'email': 'visitor@example.test',
-            'message': 'Checking explicit proxy rate limit.',
-        }
-
-        # Requests through the configured Caddy-only IP use distinct visitor buckets
-        # and resist spoofed left-side X-Forwarded-For hops.
-        for i in range(5):
-            response = self.post_form(
-                '/send_mail',
-                valid,
-                REMOTE_ADDR='172.30.250.2',
-                HTTP_X_FORWARDED_FOR=f'198.51.100.{i}, 203.0.113.20',
-            )
-            self.assertEqual(response.status_code, 200)
-        blocked = self.post_form(
-            '/send_mail',
-            valid,
-            REMOTE_ADDR='172.30.250.2',
-            HTTP_X_FORWARDED_FOR='198.51.100.99, 203.0.113.20',
-        )
-        self.assertEqual(blocked.status_code, 429)
-
-        second_visitor = self.post_form(
-            '/send_mail',
-            valid,
-            REMOTE_ADDR='172.30.250.2',
-            HTTP_X_FORWARDED_FOR='203.0.113.21',
-        )
-        self.assertEqual(second_visitor.status_code, 200)
-
-        # Another peer even in the same /28 subnet is untrusted and cannot spoof XFF.
-        for i in range(5):
-            response = self.post_form(
-                '/send_mail',
-                valid,
-                REMOTE_ADDR='172.30.250.9',
-                HTTP_X_FORWARDED_FOR=f'203.0.113.{30 + i}',
-            )
-            self.assertEqual(response.status_code, 200)
-        blocked_same_subnet = self.post_form(
-            '/send_mail',
-            valid,
-            REMOTE_ADDR='172.30.250.9',
-            HTTP_X_FORWARDED_FOR='203.0.113.99',
-        )
-        self.assertEqual(blocked_same_subnet.status_code, 429)
 
     def _login_admin(self, username, password):
         login_url = '/admin/login/?next=/admin/'

@@ -181,7 +181,7 @@ returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
 
 - **Logs**: The `ini_app.contact` logger emits errors only (`ERROR` level) to
   stderr, recording `submission_id`, `stage` (`save`, `configuration`,
-  `construction`, `delivery`), and `exception_class` — never success logs,
+  `delivery`), and `exception_class` — never success logs,
   visitor PII, credentials, or raw exception text.
 - **Admin inspection**: Open **Contact submissions** in Django Admin (read-only)
   to view, filter by creation time, and search saved leads by name, email, or

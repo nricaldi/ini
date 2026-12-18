@@ -49,11 +49,10 @@ def create_review(request):
 @csrf_protect
 def send_mail(request):
     if is_contact_rate_limited(request):
-        window = getattr(settings, 'CONTACT_RATE_LIMIT_WINDOW', 600)
         return JsonResponse(
             {'error': 'Too many messages sent. Please wait a few minutes and try again.'},
             status=429,
-            headers={'Retry-After': str(window)},
+            headers={'Retry-After': str(settings.CONTACT_RATE_LIMIT_WINDOW)},
         )
 
     if request.POST.get('website', '').strip():
@@ -69,11 +68,7 @@ def send_mail(request):
         return JsonResponse({'errors': errors}, status=400)
 
     try:
-        submission = ContactSubmission.objects.create(
-            name=form.cleaned_data['name'],
-            email=form.cleaned_data['email'],
-            message=form.cleaned_data['message'],
-        )
+        submission = ContactSubmission.objects.create(**form.cleaned_data)
     except Exception as exc:
         log_contact_error(
             submission_id='none',
