@@ -9,7 +9,8 @@ from .contact import (
     notify_contact_submission,
 )
 from .forms import ContactForm
-from .models import ContactSubmission, Image, Testimonial
+from .gallery import GALLERY_IMAGES
+from .models import ContactSubmission, Testimonial
 
 # Create your views here.
 def index(request): 
@@ -78,10 +79,8 @@ def send_mail(request):
 
 
 def gallery(request):
-    all_images = Image.objects.all().order_by("-created_at")
-
     context = {
-        "all_images": all_images
+        "all_images": GALLERY_IMAGES,
     }
 
     return render(request, "gallery.html", context)

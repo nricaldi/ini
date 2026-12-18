@@ -8,6 +8,8 @@ class Testimonial(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+# Retained to preserve legacy gallery records and migration history;
+# the live gallery serves static assets defined in ini_app/gallery.py.
 class Image(models.Model):
     name = models.CharField(max_length=255, default='img')
     img = models.FileField()
