@@ -39,7 +39,7 @@
             <div class="red">
                 <div>
                     <h4>Call For a free Quote:</h4>
-                    <h4 class="number">(703) - 582 - 9734</h4>
+                    <h4 class="number"><a href="tel:+1-703-582-9734">(703)-582-9734</a></h4>
                 </div>
             </div>
             
@@ -290,37 +290,7 @@
             {% endfor %}
         </div>
 
-        <div class="review-form">
-            <h2>Leave a review</h2>
-
-            <div id="review_results" aria-live="polite"></div>
-            <form action="/create_review" method="post" id="review-form">
-                {% csrf_token %} 
-                <p class="review-name">
-                    <input type="text" name="name" placeholder="Name" id="review-name"></input>
-                </p>
-
-                <div class="review-rating">
-                    <select name="rating" id="review-rating">
-                        <option value="1">&#9733;&#9734;&#9734;&#9734;&#9734;</option>
-                        <option value="2">&#9733;&#9733;&#9734;&#9734;&#9734;</option>
-                        <option value="3">&#9733;&#9733;&#9733;&#9734;&#9734;</option>
-                        <option value="4">&#9733;&#9733;&#9733;&#9733;&#9734;</option>
-                        <option value="5" selected>&#9733;&#9733;&#9733;&#9733;&#9733;</option>
-                    </select>
-
-                </div>
-
-                <p class="full">
-                    <textarea name="message" rows="5" placeholder="Message" id="review-message"></textarea>
-                </p>
-
-                <p class="button">
-                    <button type="submit" class="btn btn-red">Submit</button>
-                </p> 
-
-            </form>
-        </div>
+        {# Public testimonial submissions are disabled until spam protection and moderation are added. #}
 
     </section>
 
@@ -349,7 +319,11 @@
                 <h2><span>Reach</span> Us</h2>
                 <ul>
                     <li><i class="fas fa-map-marker-alt"></i> DMV Area</li>
-                    <li class="dark-number"><i class="fas fa-phone-alt"></i> (703)-582-9734</li>
+                    <li class="dark-number">
+                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-703-582-9734">(703)-582-9734</a>
+                        <br>
+                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-571-778-9227">(571)-778-9227</a>
+                    </li>
                     <li><i class="fas fa-envelope"></i> ini1services@gmail.com</li>
                 </ul>
             </div>
@@ -388,15 +362,8 @@
 
     <footer>
         <div class="footer-container">
-            <div>
-                <ul>
-                    
-                </ul>
-                <ul>
-
-                </ul>
-            </div>
-            <p>&copy; 2020 All rights reserved</p>
+            <p>&copy; 2020 INI Services All rights reserved</p>
+            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="/gallery">Gallery</a> | <a href="#contact">Contact</a></p>
         </div>
     </footer>
 {% endblock %}

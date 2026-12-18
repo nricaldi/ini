@@ -33,17 +33,10 @@ def index(request):
     return render(request, "index.html", context)
 
 def create_review(request):
-    if request.method == 'POST':
-        name = request.POST.get('name')
-        rating = request.POST.get('rating')
-        message = request.POST.get('message')
-        
-        review = Testimonial(name=name, rating=rating, message=message)
-        review.save()
-
-        return HttpResponse()
-    else: 
-        return HttpResponse()
+    return JsonResponse(
+        {'error': 'Public testimonial submissions are currently disabled.'},
+        status=403,
+    )
 
 @require_POST
 @csrf_protect

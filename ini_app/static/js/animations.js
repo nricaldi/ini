@@ -18,7 +18,7 @@ if (window.gsap) {
             new ScrollMagic.Scene({triggerElement: '#services'})
                 .setTween(services)
                 .addTo(controller);
-            new ScrollMagic.Scene({triggerElement: '.testimonials form'})
+            new ScrollMagic.Scene({triggerElement: '.testimonials'})
                 .setTween(steps)
                 .addTo(controller);
         }
