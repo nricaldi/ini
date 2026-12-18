@@ -1,7 +1,9 @@
+from html.parser import HTMLParser
 import json
 import logging
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.contrib import admin
@@ -88,6 +90,60 @@ class SiteFlowsTests(TestCase):
             '<a href="#services">Services</a> | <a href="/gallery">Gallery</a> | '
             '<a href="#contact">Contact</a></p>',
         )
+
+    def test_rendered_local_image_references_resolve_with_exact_case(self):
+        class ImageSrcParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.srcs = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag == 'img':
+                    src = dict(attrs).get('src')
+                    if src is not None:
+                        self.srcs.append(src)
+
+        rendered_srcs = {}
+        for route in ('/', '/gallery'):
+            response = self.client.get(route)
+            self.assertEqual(response.status_code, 200)
+            parser = ImageSrcParser()
+            parser.feed(response.content.decode())
+            self.assertTrue(parser.srcs, f'Expected at least one <img> on {route}')
+            rendered_srcs[route] = parser.srcs
+
+            for src in parser.srcs:
+                parsed = urlsplit(src)
+                if parsed.scheme or parsed.netloc:
+                    continue
+                self.assertTrue(
+                    parsed.path.startswith(settings.STATIC_URL),
+                    f'Local image {src!r} on {route} does not start with {settings.STATIC_URL!r}',
+                )
+                relative_path = parsed.path[len(settings.STATIC_URL):]
+                self.assertTrue(
+                    relative_path and not relative_path.startswith('/'),
+                    f'Invalid static image path {src!r} on {route}',
+                )
+                resolved = finders.find(relative_path)
+                self.assertIsNotNone(
+                    resolved,
+                    f'Missing static image asset {relative_path!r} referenced on {route}',
+                )
+                rel_parts = Path(relative_path).parts
+                resolved_path = Path(resolved)
+                current = resolved_path.parents[len(rel_parts) - 1]
+                for part in rel_parts:
+                    entries = {entry.name for entry in current.iterdir()}
+                    self.assertIn(
+                        part,
+                        entries,
+                        f'Case mismatch for {part!r} in static image {relative_path!r} on {route}',
+                    )
+                    current = current / part
+                self.assertTrue(current.is_file(), f'Static image {relative_path!r} is not a file')
+
+        self.assertIn(f'{settings.STATIC_URL}img/Hammer-icon.svg', rendered_srcs['/'])
 
     def test_public_testimonial_submission_endpoint_is_disabled(self):
         get_response = self.client.get('/create_review')
