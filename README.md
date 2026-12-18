@@ -33,7 +33,7 @@ your shell for native runs.
 
 The [staging preview](https://staging.iniservices.com/) runs on the Linode as
 `brok`. Gunicorn listens on `127.0.0.1:18000`, and Apache provides HTTPS and
-the preview password. Staging has its own SQLite database and uploads, and
+the preview password. Staging has its own SQLite database, and
 contact submissions skip email delivery.
 
 1. From your checkout, make sure you can run `ssh ini-staging`. Set up that
@@ -123,6 +123,14 @@ docker compose run --rm web python manage.py collectstatic --clear --noinput
 
 The second command clears the generated `STATIC_ROOT` before copying the old
 assets. Keep traffic paused until collection and any schema rollback are complete.
+
+## Static gallery
+
+The `/gallery` page serves nine optimized WebP assets committed under
+`ini_app/static/img/gallery/` using static metadata in `ini_app/gallery.py`.
+It has no runtime S3, database, or Django Admin upload dependency. The legacy
+`ini_app.Image` model and existing migrations are retained so legacy database
+rows and migration history stay intact; destructive table removal is deferred.
 
 ## Contact form reliability & operations
 
