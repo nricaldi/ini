@@ -151,7 +151,7 @@ returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
    [Anymail Resend backend](https://anymail.dev/en/stable/esps/resend/)
    uses `DJANGO_EMAIL_TIMEOUT` (10 seconds by default) for HTTP requests.
    A successful connectivity check alone cannot verify authenticated sending.
-5. Apply migrations through `0009_simplify_contact_submission`. Keep
+5. Apply migrations through `0007_contactsubmission`. Keep
    `DJANGO_DISABLE_CONTACT_EMAIL=1` in preview. For an authorized live test,
    check the provider event and the recipient inbox separately.
 
