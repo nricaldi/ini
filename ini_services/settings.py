@@ -20,6 +20,14 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+CONTACT_TRUSTED_PROXIES = [
+    proxy.strip() for proxy in
+    os.environ.get("DJANGO_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+    if proxy.strip()
+]
+CONTACT_RATE_LIMIT_MAX = 5
+CONTACT_RATE_LIMIT_WINDOW = 600
+
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SESSION_COOKIE_SECURE = True
@@ -29,6 +37,7 @@ if not DEBUG:
 # Application definition
 
 INSTALLED_APPS = [
+    'anymail',
     'ini_app',
     'django.contrib.admin',
     'django.contrib.auth',
@@ -122,3 +131,31 @@ STATIC_URL = '/static/'
 STATIC_ROOT = os.environ.get('DJANGO_STATIC_ROOT', os.path.join(BASE_DIR, 'staticfiles'))
 MEDIA_ROOT = os.environ.get('DJANGO_MEDIA_ROOT', os.path.join(BASE_DIR, 'media'))
 MEDIA_URL = '/media/'
+
+
+# Email / Contact notification settings
+
+EMAIL_BACKEND = 'anymail.backends.resend.EmailBackend'
+ANYMAIL = {
+    'RESEND_API_KEY': os.environ.get('RESEND_API_KEY', '').strip(),
+    'REQUESTS_TIMEOUT': int(os.environ.get('DJANGO_EMAIL_TIMEOUT') or 10),
+}
+DEFAULT_FROM_EMAIL = os.environ.get('DJANGO_DEFAULT_FROM_EMAIL', '').strip()
+CONTACT_RECIPIENT_EMAIL = os.environ.get(
+    'DJANGO_CONTACT_RECIPIENT_EMAIL',
+    '',
+).strip()
+
+# Emit sanitized contact notification errors to stderr even when DEBUG is off.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'contact_stderr': {'class': 'logging.StreamHandler'}},
+    'loggers': {
+        'ini_app.contact': {
+            'handlers': ['contact_stderr'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+    },
+}

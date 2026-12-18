@@ -11,6 +11,29 @@ function validationErrors(data) {
     return errors;
 }
 
+function contactValidationErrors(data) {
+    const name = (data.get('name') || '').trim();
+    const email = (data.get('email') || '').trim();
+    const message = (data.get('message') || '').trim();
+    if (!name && !message && !email) return ['Form cannot be empty'];
+
+    const errors = [];
+    if (name.length < 2) errors.push('Name must be at least 2 characters.');
+    if (!email || !email.includes('@')) errors.push('Please enter a valid email address.');
+    if (message.length < 10) errors.push('Message must be at least 10 characters.');
+    return errors;
+}
+
+async function contactErrorMessages(response) {
+    const payload = await response.json().catch(() => null);
+    if (payload?.errors?.length) return payload.errors;
+    if (payload?.error) return [payload.error];
+    if (response.status === 403) {
+        return ['Your session expired. Please refresh the page and try again.'];
+    }
+    return ['We could not send your message right now. Please try again later.'];
+}
+
 function showFeedback(results, messages, isError = false) {
     results.replaceChildren(...messages.map(message => {
         const paragraph = document.createElement('p');
@@ -25,17 +48,19 @@ function showFeedback(results, messages, isError = false) {
     }));
 }
 
-function handleForm(formId, resultsId, onSuccess) {
+function handleForm(formId, resultsId, onSuccess, options = {}) {
     const form = document.getElementById(formId);
     const results = document.getElementById(resultsId);
     const submitButton = form.querySelector('[type="submit"]');
+    const validate = options.validate || validationErrors;
+    const onHttpError = options.onHttpError;
 
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (submitButton.disabled) return;
 
         const data = new FormData(form);
-        const errors = validationErrors(data);
+        const errors = validate(data);
         showFeedback(results, errors, true);
         if (errors.length) return;
 
@@ -45,7 +70,14 @@ function handleForm(formId, resultsId, onSuccess) {
                 method: form.method,
                 body: new URLSearchParams(data),
             });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            if (!response.ok) {
+                if (onHttpError) {
+                    const messages = await onHttpError(response);
+                    showFeedback(results, messages, true);
+                    return;
+                }
+                throw new Error(`HTTP ${response.status}`);
+            }
 
             form.reset();
             onSuccess(results, form);
@@ -58,6 +90,14 @@ function handleForm(formId, resultsId, onSuccess) {
 }
 
 handleForm('review-form', 'review_results', () => window.location.reload());
-handleForm('contact-form', 'contact_results', (results, form) => {
-    showFeedback(results, [form.dataset.successMessage]);
-});
+handleForm(
+    'contact-form',
+    'contact_results',
+    (results, form) => {
+        showFeedback(results, [form.dataset.successMessage]);
+    },
+    {
+        validate: contactValidationErrors,
+        onHttpError: contactErrorMessages,
+    },
+);

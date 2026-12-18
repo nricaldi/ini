@@ -359,18 +359,22 @@
                 <div id="contact_results" aria-live="polite"></div>
     
                 <form action="/send_mail" method="post" id="contact-form"
-                    data-success-message="{% if contact_email_disabled %}Preview submission received. Email delivery is disabled.{% else %}Email Sent.{% endif %}">
+                    data-success-message="{% if contact_email_disabled %}Preview submission received. Email delivery is disabled.{% else %}Your message has been received.{% endif %}">
                     {% csrf_token %} 
+                    <div class="contact-honeypot" aria-hidden="true">
+                        <label for="contact-website">Website</label>
+                        <input type="text" name="website" id="contact-website" tabindex="-1" autocomplete="off">
+                    </div>
                     <p class="form-name">
-                        <input type="text" name="name" placeholder="Name" id="contact-name"></input>
+                        <input type="text" name="name" placeholder="Name" id="contact-name" maxlength="120"></input>
                     </p>
     
                     <p class="form-email">
-                        <input type="email" name="email" placeholder="Email" id="contact-email"></input>
+                        <input type="email" name="email" placeholder="Email" id="contact-email" maxlength="254"></input>
                     </p>
     
                     <p class="full">
-                        <textarea name="message" rows="10" placeholder="Message" id="contact-message"></textarea>
+                        <textarea name="message" rows="10" placeholder="Message" id="contact-message" maxlength="5000"></textarea>
                     </p>
     
                     <p class="button">
