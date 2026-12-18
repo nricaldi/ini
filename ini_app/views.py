@@ -5,11 +5,11 @@ from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.http import require_POST
 from .contact import (
     is_contact_rate_limited,
-    log_contact_event,
+    log_contact_error,
     notify_contact_submission,
 )
 from .forms import ContactForm
-from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
+from .models import ContactSubmission, Image, Testimonial
 
 # Create your views here.
 def index(request): 
@@ -73,13 +73,11 @@ def send_mail(request):
             name=form.cleaned_data['name'],
             email=form.cleaned_data['email'],
             message=form.cleaned_data['message'],
-            status=ContactSubmission.Status.PENDING,
         )
     except Exception as exc:
-        log_contact_event(
+        log_contact_error(
             submission_id='none',
-            stage=ContactNotificationAttempt.Stage.STATUS_UPDATE,
-            outcome=ContactNotificationAttempt.Outcome.FAILED,
+            stage='save',
             exception_class=type(exc).__name__,
         )
         return JsonResponse(

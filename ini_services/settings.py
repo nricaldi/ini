@@ -27,7 +27,6 @@ CONTACT_TRUSTED_PROXIES = [
 ]
 CONTACT_RATE_LIMIT_MAX = 5
 CONTACT_RATE_LIMIT_WINDOW = 600
-CONTACT_STALE_PENDING_MINUTES = 15
 
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -147,7 +146,7 @@ CONTACT_RECIPIENT_EMAIL = os.environ.get(
     '',
 ).strip()
 
-# Preserve backend acceptance evidence even if the subsequent database write fails.
+# Emit sanitized contact notification errors to stderr even when DEBUG is off.
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -155,7 +154,7 @@ LOGGING = {
     'loggers': {
         'ini_app.contact': {
             'handlers': ['contact_stderr'],
-            'level': 'INFO',
+            'level': 'ERROR',
             'propagate': False,
         },
     },
