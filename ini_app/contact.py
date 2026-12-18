@@ -103,16 +103,8 @@ def _validate_email_configuration():
     if not from_email or not recipient:
         return None
 
-    backend = (getattr(settings, 'EMAIL_BACKEND', '') or '').strip()
-    if backend == 'django.core.mail.backends.smtp.EmailBackend':
-        host = (getattr(settings, 'EMAIL_HOST', '') or '').strip()
-        user = (getattr(settings, 'EMAIL_HOST_USER', '') or '').strip()
-        password = getattr(settings, 'EMAIL_HOST_PASSWORD', '') or ''
-        if not host:
-            return None
-        if host.lower() == 'smtp.gmail.com' and (not user or not password):
-            return None
-        if bool(user) != bool(password):
+    if settings.EMAIL_BACKEND == 'anymail.backends.resend.EmailBackend':
+        if not settings.ANYMAIL.get('RESEND_API_KEY'):
             return None
 
     return from_email, recipient
@@ -133,7 +125,7 @@ def _build_contact_email(submission, from_email, recipient):
     )
 
 
-def _record_outcome(submission, status, outcome, stage, exception_class=''):
+def _record_outcome(submission, status, outcome, stage, exception_class='', provider_message_id=''):
     try:
         with transaction.atomic():
             submission.status = status
@@ -143,6 +135,7 @@ def _record_outcome(submission, status, outcome, stage, exception_class=''):
                 outcome=outcome,
                 stage=stage,
                 exception_class=exception_class,
+                provider_message_id=provider_message_id,
             )
     except Exception as exc:
         log_contact_event(
@@ -251,6 +244,9 @@ def notify_contact_submission(submission):
     _record_outcome(
         submission,
         status=Status.SENT,
+        provider_message_id=getattr(
+            getattr(email_message, 'anymail_status', None), 'message_id', None
+        ) or '',
         outcome=Outcome.SENT,
         stage=Stage.DELIVERY,
     )

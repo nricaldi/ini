@@ -26,8 +26,8 @@ class ImageAdmin(admin.ModelAdmin):
 
 class ContactNotificationAttemptInline(admin.TabularInline):
     model = ContactNotificationAttempt
-    fields = ('attempted_at', 'outcome', 'stage', 'exception_class')
-    readonly_fields = ('attempted_at', 'outcome', 'stage', 'exception_class')
+    fields = ('attempted_at', 'outcome', 'stage', 'exception_class', 'provider_message_id')
+    readonly_fields = ('attempted_at', 'outcome', 'stage', 'exception_class', 'provider_message_id')
     extra = 0
     can_delete = False
 
@@ -97,7 +97,7 @@ class ContactSubmissionAdmin(admin.ModelAdmin):
                     'stale_minutes': stale_minutes,
                     'action_checkbox_name': helpers.ACTION_CHECKBOX_NAME,
                     'verification_error': (
-                        'Please confirm that you checked the recipient inbox and '
+                        'Please confirm that you checked Resend, the recipient inbox and '
                         'ini_app.contact logs to verify these submissions were not '
                         'already delivered.'
                     ),
@@ -180,7 +180,7 @@ class ContactSubmissionAdmin(admin.ModelAdmin):
             level = messages.WARNING
         self.message_user(
             request,
-            f'Retried {sent + failed} failed submission(s): {sent} sent, {failed} failed, {skipped} skipped.',
+            f'Retried {sent + failed} failed submission(s): {sent} accepted by provider, {failed} failed, {skipped} skipped.',
             level=level,
         )
 

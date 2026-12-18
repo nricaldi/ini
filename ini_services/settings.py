@@ -38,6 +38,7 @@ if not DEBUG:
 # Application definition
 
 INSTALLED_APPS = [
+    'anymail',
     'ini_app',
     'django.contrib.admin',
     'django.contrib.auth',
@@ -135,41 +136,12 @@ MEDIA_URL = '/media/'
 
 # Email / Contact notification settings
 
-def _env_bool(name, default=False):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _env_int(name, default):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return int(raw.strip())
-
-
-EMAIL_BACKEND = os.environ.get(
-    'DJANGO_EMAIL_BACKEND',
-    'django.core.mail.backends.smtp.EmailBackend',
-)
-EMAIL_HOST = os.environ.get('DJANGO_EMAIL_HOST', 'smtp.gmail.com').strip()
-EMAIL_PORT = _env_int('DJANGO_EMAIL_PORT', 587)
-EMAIL_USE_TLS = _env_bool('DJANGO_EMAIL_USE_TLS', True)
-EMAIL_USE_SSL = _env_bool('DJANGO_EMAIL_USE_SSL', False)
-EMAIL_TIMEOUT = _env_int('DJANGO_EMAIL_TIMEOUT', 10)
-EMAIL_HOST_USER = os.environ.get(
-    'DJANGO_EMAIL_HOST_USER',
-    os.environ.get('EMAIL_USER', ''),
-).strip()
-EMAIL_HOST_PASSWORD = os.environ.get(
-    'DJANGO_EMAIL_HOST_PASSWORD',
-    os.environ.get('EMAIL_PASS', ''),
-)
-DEFAULT_FROM_EMAIL = os.environ.get(
-    'DJANGO_DEFAULT_FROM_EMAIL',
-    EMAIL_HOST_USER,
-).strip()
+EMAIL_BACKEND = 'anymail.backends.resend.EmailBackend'
+ANYMAIL = {
+    'RESEND_API_KEY': os.environ.get('RESEND_API_KEY', '').strip(),
+    'REQUESTS_TIMEOUT': int(os.environ.get('DJANGO_EMAIL_TIMEOUT') or 10),
+}
+DEFAULT_FROM_EMAIL = os.environ.get('DJANGO_DEFAULT_FROM_EMAIL', '').strip()
 CONTACT_RECIPIENT_EMAIL = os.environ.get(
     'DJANGO_CONTACT_RECIPIENT_EMAIL',
     '',

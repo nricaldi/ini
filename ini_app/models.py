@@ -19,7 +19,7 @@ class Image(models.Model):
 class ContactSubmission(models.Model):
     class Status(models.TextChoices):
         PENDING = 'pending', 'Pending'
-        SENT = 'sent', 'Sent'
+        SENT = 'sent', 'Accepted by provider'
         FAILED = 'failed', 'Failed'
         DISABLED = 'disabled', 'Disabled'
 
@@ -47,7 +47,7 @@ class ContactSubmission(models.Model):
 
 class ContactNotificationAttempt(models.Model):
     class Outcome(models.TextChoices):
-        SENT = 'sent', 'Sent'
+        SENT = 'sent', 'Accepted by provider'
         FAILED = 'failed', 'Failed'
         DISABLED = 'disabled', 'Disabled'
 
@@ -65,6 +65,7 @@ class ContactNotificationAttempt(models.Model):
     attempted_at = models.DateTimeField(auto_now_add=True, db_index=True)
     outcome = models.CharField(max_length=16, choices=Outcome.choices)
     stage = models.CharField(max_length=32, choices=Stage.choices)
+    provider_message_id = models.CharField(max_length=255, blank=True)
     exception_class = models.CharField(max_length=255, blank=True, default='')
 
     class Meta:

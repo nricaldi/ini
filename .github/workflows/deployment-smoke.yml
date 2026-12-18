@@ -118,7 +118,7 @@ jobs:
           APP_UID=$(id -u)
           APP_GID=$(id -g)
           ENV
-          printf '%s\n' 'EMAIL_USER=base-only@example.test' 'EMAIL_PASS=base-only' > .env
+          printf '%s\n' 'RESEND_API_KEY=base-only' > .env
           docker compose --project-name ini-preview-ci --env-file .env.preview \
             -f compose.yaml -f compose.preview.yaml config --format json |
             jq -e --arg state_dir "$state_dir" '
@@ -130,7 +130,7 @@ jobs:
               ($proxy.networks.app.ipv4_address | type == "string" and length > 0) and
               ($web.environment.DJANGO_TRUSTED_PROXIES == $proxy.networks.app.ipv4_address) and
               ($web.volumes | length == 1 and .[0].source == $state_dir) and
-              ($web.environment | has("EMAIL_USER") or has("EMAIL_PASS") | not)
+              ($web.environment | has("RESEND_API_KEY") | not)
             ' > /dev/null
           preview() {
             docker compose --project-name ini-preview-ci --env-file .env.preview \

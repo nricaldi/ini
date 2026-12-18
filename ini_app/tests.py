@@ -1,6 +1,7 @@
 import logging
 from datetime import timedelta
-import smtplib
+import json
+from requests import Response, Timeout
 from unittest.mock import patch
 
 from django.conf import settings
@@ -266,12 +267,10 @@ class SiteFlowsTests(TestCase):
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=False,
-        EMAIL_BACKEND='django.core.mail.backends.smtp.EmailBackend',
-        EMAIL_HOST='smtp.gmail.com',
-        EMAIL_HOST_USER='',
-        EMAIL_HOST_PASSWORD='',
-        DEFAULT_FROM_EMAIL='',
-        CONTACT_RECIPIENT_EMAIL='',
+        EMAIL_BACKEND='anymail.backends.resend.EmailBackend',
+        ANYMAIL={'RESEND_API_KEY': ''},
+        DEFAULT_FROM_EMAIL='contact@notifications.iniservices.com',
+        CONTACT_RECIPIENT_EMAIL='inbox@example.test',
     )
     def test_contact_missing_config_retains_lead_and_returns_empty_200(self):
         with self.assertLogs('ini_app.contact', level='ERROR') as logs:
@@ -328,7 +327,7 @@ class SiteFlowsTests(TestCase):
         with patch.object(
             mail.EmailMessage,
             'send',
-            side_effect=smtplib.SMTPAuthenticationError(535, b'super-secret-smtp-error'),
+            side_effect=Timeout('private provider error'),
         ):
             with self.assertLogs('ini_app.contact', level='ERROR') as logs:
                 response = self.post_form(
@@ -341,8 +340,8 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(sub2.status, ContactSubmission.Status.FAILED)
         att2 = sub2.notification_attempts.get()
         self.assertEqual(att2.stage, ContactNotificationAttempt.Stage.DELIVERY)
-        self.assertEqual(att2.exception_class, 'SMTPAuthenticationError')
-        self.assertNotIn('super-secret-smtp-error', '\n'.join(logs.output))
+        self.assertEqual(att2.exception_class, 'Timeout')
+        self.assertNotIn('private provider error', '\n'.join(logs.output))
         self.assertNotIn('user2@example.test', '\n'.join(logs.output))
 
         # 3. Zero sends
@@ -514,7 +513,7 @@ class SiteFlowsTests(TestCase):
             submission=sub_failed,
             outcome=ContactNotificationAttempt.Outcome.FAILED,
             stage=ContactNotificationAttempt.Stage.DELIVERY,
-            exception_class='SMTPConnectError',
+            exception_class='Timeout',
         )
         sub_sent = ContactSubmission.objects.create(
             name='Bob Sent',
@@ -539,7 +538,7 @@ class SiteFlowsTests(TestCase):
 
         detail = self.client.get(f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/')
         self.assertEqual(detail.status_code, 200)
-        self.assertContains(detail, 'SMTPConnectError')
+        self.assertContains(detail, 'Timeout')
         self.assertContains(detail, 'Kitchen sink repair needed.')
 
         # Read-only enforcement: add, delete, and edit POST are all forbidden
@@ -698,7 +697,7 @@ class SiteFlowsTests(TestCase):
         with patch.object(
             mail.EmailMessage,
             'send',
-            side_effect=smtplib.SMTPConnectError(421, b'smtp down secret'),
+            side_effect=Timeout('private timeout'),
         ), patch.object(
             ContactNotificationAttempt.objects,
             'create',
@@ -720,14 +719,14 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
         joined_logs = '\n'.join(logs.output)
         self.assertIn(
-            f'submission_id={submission.pk} stage=delivery outcome=failed exception_class=SMTPConnectError',
+            f'submission_id={submission.pk} stage=delivery outcome=failed exception_class=Timeout',
             joined_logs,
         )
         self.assertIn(
             f'submission_id={submission.pk} stage=status_update outcome=failed exception_class=DatabaseError',
             joined_logs,
         )
-        self.assertNotIn('smtp down secret', joined_logs)
+        self.assertNotIn('private timeout', joined_logs)
         self.assertNotIn('db locked secret', joined_logs)
         self.assertNotIn('stuck@example.test', joined_logs)
 
@@ -939,3 +938,50 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(len(mail.outbox), 1)
         submission.refresh_from_db()
         self.assertEqual(submission.status, ContactSubmission.Status.SENT)
+
+    @override_settings(
+        DISABLE_CONTACT_EMAIL=False,
+        EMAIL_BACKEND='anymail.backends.resend.EmailBackend',
+        ANYMAIL={'RESEND_API_KEY': 'test-only-key', 'REQUESTS_TIMEOUT': 10},
+        DEFAULT_FROM_EMAIL='contact@notifications.iniservices.com',
+        CONTACT_RECIPIENT_EMAIL='office@example.test',
+    )
+    @patch('requests.Session.send')
+    def test_resend_rejection_then_acceptance_on_manual_retry(self, send):
+        def provider(request, **kwargs):
+            response = Response()
+            response.request = request
+            response.status_code = 429 if send.call_count == 1 else 200
+            response._content = (
+                b'{"message":"private provider response"}'
+                if response.status_code == 429 else b'{"id":"resend-test-id"}'
+            )
+            return response
+
+        send.side_effect = provider
+        with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+            response = self.post_form('/send_mail', {
+                'name': 'Customer', 'email': 'visitor@example.test',
+                'message': 'Request an estimate.',
+            })
+        self.assertEqual(response.status_code, 200)
+        lead = ContactSubmission.objects.get()
+        self.assertEqual(lead.status, 'failed')
+        self.assertEqual(lead.notification_attempts.get().provider_message_id, '')
+        for private in ('test-only-key', 'private provider response', 'visitor@example.test'):
+            self.assertNotIn(private, str(logs.output))
+
+        self.assertEqual(retry_contact_submission(lead), 'sent')
+        self.assertEqual(send.call_count, 2)
+        request = send.call_args.args[0]
+        self.assertEqual(request.method, 'POST')
+        self.assertEqual(request.url, 'https://api.resend.com/emails')
+        self.assertEqual(request.headers['Authorization'], 'Bearer test-only-key')
+        self.assertEqual(send.call_args.kwargs['timeout'], 10)
+        payload = json.loads(request.body)
+        self.assertEqual(payload['from'], 'contact@notifications.iniservices.com')
+        self.assertEqual(payload['to'], ['office@example.test'])
+        self.assertEqual(payload['reply_to'], ['visitor@example.test'])
+        attempt = lead.notification_attempts.get(outcome='sent')
+        self.assertEqual(attempt.provider_message_id, 'resend-test-id')
+        self.assertEqual(attempt.get_outcome_display(), 'Accepted by provider')
