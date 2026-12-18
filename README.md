@@ -127,12 +127,12 @@ assets. Keep traffic paused until collection and any schema rollback are complet
 ## Contact form reliability & operations
 
 Valid contact submissions are committed to SQLite (`ContactSubmission`) before
-email delivery is attempted, and every notification attempt is recorded in
-`ContactNotificationAttempt`. If email delivery fails or is misconfigured, the
-lead is retained in the database as `failed` and the visitor still receives a
-confirmation response (`Your message has been received.`). When
-`DJANGO_DISABLE_CONTACT_EMAIL=1` (as in staging preview), submissions are saved
-with status `disabled` without contacting Resend.
+a single best-effort email notification is attempted via Anymail's Resend HTTPS
+backend. If email delivery fails or is misconfigured, the lead is still retained
+in SQLite and the visitor still receives a confirmation response
+(`Your message has been received.`). If saving the lead itself fails, the form
+returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
+(as in staging preview), submissions are saved without contacting Resend.
 
 ### Resend setup
 
@@ -151,7 +151,7 @@ with status `disabled` without contacting Resend.
    [Anymail Resend backend](https://anymail.dev/en/stable/esps/resend/)
    uses `DJANGO_EMAIL_TIMEOUT` (10 seconds by default) for HTTP requests.
    A successful connectivity check alone cannot verify authenticated sending.
-5. Apply migrations through `0008_resend_acceptance`. Keep
+5. Apply migrations through `0009_simplify_contact_submission`. Keep
    `DJANGO_DISABLE_CONTACT_EMAIL=1` in preview. For an authorized live test,
    check the provider event and the recipient inbox separately.
 
@@ -177,37 +177,15 @@ with status `disabled` without contacting Resend.
     default `172.30.250.2`) and `web` automatically sets
     `DJANGO_TRUSTED_PROXIES` to that Caddy-only address.
 
-### Monitoring and recovery
+### Monitoring and admin inspection
 
-The stored value `sent` means **Accepted by provider**. Look up the attempt's
-provider message ID in Resend to investigate subsequent delivery or bounce
-events. The app does not track inbox delivery. A timeout can leave acceptance
-uncertain, so check provider history before retrying to avoid duplicates.
-
-- **Logs**: The `ini_app.contact` logger records only `submission_id`,
-  `stage` (`configuration`, `construction`, `delivery`, `status_update`),
-  `outcome`, and `exception_class` (never visitor PII or raw exception text).
+- **Logs**: The `ini_app.contact` logger emits errors only (`ERROR` level) to
+  stderr, recording `submission_id`, `stage` (`save`, `configuration`,
+  `construction`, `delivery`), and `exception_class` — never success logs,
+  visitor PII, credentials, or raw exception text.
 - **Admin inspection**: Open **Contact submissions** in Django Admin (read-only)
-  to search leads, filter by status (`pending`, `sent`, `failed`, `disabled`),
-  and inspect inline notification attempt history.
-- **Retrying failed leads**: After resolving a provider or configuration issue,
-  select failed submissions in Django Admin and run **Retry failed
-  notifications**. Only superusers or staff with the
-  `ini_app.retry_contact_notification` permission can run this action. Only
-  `failed` submissions are retried, and an atomic status claim updates
-  `updated_at` and prevents duplicate retries.
-- **Recovering stale pending leads**: If a worker is interrupted after claiming
-  a submission or a database status write fails after an attempt, a submission
-  can remain `pending`. The `ini_app.contact` logger records the actual
-  API result (`stage=delivery`, `outcome=sent` or `outcome=failed`) before
-  persisting status so you can verify what happened. Once a `pending`
-  submission is older than 15 minutes (`updated_at`), an operator with
-  `ini_app.retry_contact_notification` can select it in Django Admin and run
-  **Mark stale pending submissions as failed (15+ min)**. The confirmation
-  screen warns about duplicate emails and requires explicit verification that
-  you checked Resend, the recipient inbox and `ini_app.contact` logs first. Recovery
-  never sends email automatically and skips fresh `pending` submissions; run
-  **Retry failed notifications** afterward if delivery is still needed.
+  to view, filter by creation time, and search saved leads by name, email, or
+  message. Lead status tracking is deferred to a future dashboard.
 
 ### Local cache limitations
 
