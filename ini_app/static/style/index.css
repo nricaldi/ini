@@ -60,6 +60,10 @@ span {
     }
 }
 
+a[href^="tel"] {
+    color: inherit;
+}
+
 /*  ****************************************
 
                 Navbar
@@ -1316,7 +1320,15 @@ footer {
     max-width: 1500px;
     height: 100%;
     margin: 0 auto;
+    padding: 0 1rem;
     display: flex;
     justify-content: center;
     align-items: center;
+    flex-direction: column;
+    gap: 0.5rem;
+    text-align: center;
+}
+
+.footer-container a {
+    color: var(--light-gray);
 }
