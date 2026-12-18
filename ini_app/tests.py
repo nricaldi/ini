@@ -1,20 +1,16 @@
-import logging
-from datetime import timedelta
 import json
-from requests import Response, Timeout
+import logging
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.contrib.auth.models import Permission
 from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
-from django.utils import timezone
+from requests import Response, Timeout
 
-from .contact import recover_stale_pending_submission, retry_contact_submission
-from .models import ContactNotificationAttempt, ContactSubmission, Image, Testimonial
+from .models import ContactSubmission, Image, Testimonial
 
 
 @override_settings(
@@ -24,9 +20,10 @@ from .models import ContactNotificationAttempt, ContactSubmission, Image, Testim
     SESSION_COOKIE_SECURE=True,
 )
 class SiteFlowsTests(TestCase):
-    def test_contact_outcomes_are_visible_without_assertlogs_overrides(self):
-        logger = logging.getLogger("ini_app.contact")
-        self.assertTrue(logger.isEnabledFor(logging.INFO))
+    def test_contact_logger_emits_errors_only_without_overrides(self):
+        logger = logging.getLogger('ini_app.contact')
+        self.assertTrue(logger.isEnabledFor(logging.ERROR))
+        self.assertFalse(logger.isEnabledFor(logging.INFO))
         self.assertTrue(logger.hasHandlers())
 
     @classmethod
@@ -84,9 +81,9 @@ class SiteFlowsTests(TestCase):
         DISABLE_CONTACT_EMAIL=True,
         EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
     )
-    def test_contact_submission_saves_disabled_without_email_when_disabled(self):
+    def test_contact_submission_saves_without_email_or_logs_when_disabled(self):
         self.assertContains(self.client.get('/'), 'Preview submission received. Email delivery is disabled.')
-        with self.assertLogs('ini_app.contact', level='INFO') as logs:
+        with self.assertNoLogs('ini_app.contact', level='INFO'):
             response = self.post_form(
                 '/send_mail',
                 {'name': 'Preview visitor', 'email': 'preview@example.test', 'message': 'Preview only.'},
@@ -95,17 +92,10 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.content, b'')
         self.assertEqual(len(mail.outbox), 0)
         submission = ContactSubmission.objects.get()
-        self.assertEqual(submission.status, ContactSubmission.Status.DISABLED)
-        attempt = submission.notification_attempts.get()
-        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.DISABLED)
-        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.CONFIGURATION)
-        self.assertEqual(attempt.exception_class, '')
-        joined_logs = '\n'.join(logs.output)
-        self.assertIn(f'submission_id={submission.pk}', joined_logs)
-        self.assertIn('stage=configuration', joined_logs)
-        self.assertIn('outcome=disabled', joined_logs)
-        self.assertNotIn('Preview visitor', joined_logs)
-        self.assertNotIn('preview@example.test', joined_logs)
+        self.assertEqual(submission.name, 'Preview visitor')
+        self.assertEqual(submission.email, 'preview@example.test')
+        self.assertEqual(submission.message, 'Preview only.')
+        self.assertIsNotNone(submission.created_at)
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=False,
@@ -120,11 +110,11 @@ class SiteFlowsTests(TestCase):
 
         def send_with_db_check(email_msg, fail_silently=False):
             saved = ContactSubmission.objects.get()
-            observed_before_send.append((saved.pk, saved.status))
+            observed_before_send.append(saved.pk)
             return original_send(email_msg, fail_silently=fail_silently)
 
         with patch.object(mail.EmailMessage, 'send', autospec=True, side_effect=send_with_db_check):
-            with self.assertLogs('ini_app.contact', level='INFO') as logs:
+            with self.assertNoLogs('ini_app.contact', level='INFO'):
                 response = self.post_form(
                     '/send_mail',
                     {
@@ -137,16 +127,11 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
         submission = ContactSubmission.objects.get()
-        self.assertEqual(observed_before_send, [(submission.pk, ContactSubmission.Status.PENDING)])
+        self.assertEqual(observed_before_send, [submission.pk])
         self.assertEqual(submission.name, 'Test customer')
         self.assertEqual(submission.email, 'customer@example.test')
         self.assertEqual(submission.message, 'Please call me back soon.')
-        self.assertEqual(submission.status, ContactSubmission.Status.SENT)
-
-        attempt = submission.notification_attempts.get()
-        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.SENT)
-        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.DELIVERY)
-        self.assertEqual(attempt.exception_class, '')
+        self.assertIsNotNone(submission.created_at)
 
         self.assertEqual(len(mail.outbox), 1)
         sent = mail.outbox[0]
@@ -157,14 +142,6 @@ class SiteFlowsTests(TestCase):
         self.assertIn('Name: Test customer', sent.body)
         self.assertIn('Email: customer@example.test', sent.body)
         self.assertIn('Message: Please call me back soon.', sent.body)
-
-        joined_logs = '\n'.join(logs.output)
-        self.assertIn(f'submission_id={submission.pk}', joined_logs)
-        self.assertIn('stage=delivery', joined_logs)
-        self.assertIn('outcome=sent', joined_logs)
-        self.assertNotIn('Test customer', joined_logs)
-        self.assertNotIn('customer@example.test', joined_logs)
-        self.assertNotIn('Please call me back soon.', joined_logs)
 
     def test_admin_login_and_changelists(self):
         review = Testimonial.objects.create(name='Admin review', rating=5, message='Great job')
@@ -260,6 +237,8 @@ class SiteFlowsTests(TestCase):
         self.assertIn('error', response.json())
         self.assertEqual(len(mail.outbox), 0)
         joined_logs = '\n'.join(logs.output)
+        self.assertIn('submission_id=none', joined_logs)
+        self.assertIn('stage=save', joined_logs)
         self.assertIn('exception_class=DatabaseError', joined_logs)
         self.assertNotIn('Private Lead', joined_logs)
         self.assertNotIn('secret@example.test', joined_logs)
@@ -285,15 +264,11 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
         submission = ContactSubmission.objects.get()
-        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
-        attempt = submission.notification_attempts.get()
-        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.FAILED)
-        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.CONFIGURATION)
-        self.assertEqual(attempt.exception_class, '')
+        self.assertEqual(submission.email, 'config@example.test')
         joined_logs = '\n'.join(logs.output)
         self.assertIn(f'submission_id={submission.pk}', joined_logs)
         self.assertIn('stage=configuration', joined_logs)
-        self.assertIn('outcome=failed', joined_logs)
+        self.assertIn('exception_class=none', joined_logs)
         self.assertNotIn('config@example.test', joined_logs)
 
     @override_settings(
@@ -302,7 +277,7 @@ class SiteFlowsTests(TestCase):
         DEFAULT_FROM_EMAIL='noreply@example.test',
         CONTACT_RECIPIENT_EMAIL='leads@example.test',
     )
-    def test_contact_construction_delivery_zero_send_and_status_update_failures(self):
+    def test_contact_construction_delivery_and_zero_send_failures(self):
         # 1. Construction error
         with patch(
             'ini_app.contact._build_contact_email',
@@ -316,12 +291,12 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
         sub1 = ContactSubmission.objects.get(email='user1@example.test')
-        self.assertEqual(sub1.status, ContactSubmission.Status.FAILED)
-        att1 = sub1.notification_attempts.get()
-        self.assertEqual(att1.stage, ContactNotificationAttempt.Stage.CONSTRUCTION)
-        self.assertEqual(att1.exception_class, 'ValueError')
-        self.assertNotIn('raw header leak', '\n'.join(logs.output))
-        self.assertNotIn('user1@example.test', '\n'.join(logs.output))
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={sub1.pk}', joined_logs)
+        self.assertIn('stage=construction', joined_logs)
+        self.assertIn('exception_class=ValueError', joined_logs)
+        self.assertNotIn('raw header leak', joined_logs)
+        self.assertNotIn('user1@example.test', joined_logs)
 
         # 2. Delivery exception
         with patch.object(
@@ -337,12 +312,12 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
         sub2 = ContactSubmission.objects.get(email='user2@example.test')
-        self.assertEqual(sub2.status, ContactSubmission.Status.FAILED)
-        att2 = sub2.notification_attempts.get()
-        self.assertEqual(att2.stage, ContactNotificationAttempt.Stage.DELIVERY)
-        self.assertEqual(att2.exception_class, 'Timeout')
-        self.assertNotIn('private provider error', '\n'.join(logs.output))
-        self.assertNotIn('user2@example.test', '\n'.join(logs.output))
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={sub2.pk}', joined_logs)
+        self.assertIn('stage=delivery', joined_logs)
+        self.assertIn('exception_class=Timeout', joined_logs)
+        self.assertNotIn('private provider error', joined_logs)
+        self.assertNotIn('user2@example.test', joined_logs)
 
         # 3. Zero sends
         with patch.object(mail.EmailMessage, 'send', return_value=0):
@@ -354,34 +329,11 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'')
         sub3 = ContactSubmission.objects.get(email='user3@example.test')
-        self.assertEqual(sub3.status, ContactSubmission.Status.FAILED)
-        att3 = sub3.notification_attempts.get()
-        self.assertEqual(att3.stage, ContactNotificationAttempt.Stage.DELIVERY)
-        self.assertEqual(att3.exception_class, '')
-        self.assertIn('stage=delivery', '\n'.join(logs.output))
-
-        # 4. Status update failure after delivery still returns empty 200 and logs
-        # both the actual delivery outcome and the status update failure safely.
-        with patch.object(
-            ContactNotificationAttempt.objects,
-            'create',
-            side_effect=DatabaseError('status db leak user4@example.test'),
-        ):
-            with self.assertLogs('ini_app.contact', level='INFO') as logs:
-                response = self.post_form(
-                    '/send_mail',
-                    {'name': 'User Four', 'email': 'user4@example.test', 'message': 'Status update failure test.'},
-                )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, b'')
-        sub4 = ContactSubmission.objects.get(email='user4@example.test')
-        self.assertEqual(sub4.status, ContactSubmission.Status.PENDING)
         joined_logs = '\n'.join(logs.output)
-        self.assertIn(f'submission_id={sub4.pk} stage=delivery outcome=sent', joined_logs)
-        self.assertIn('stage=status_update', joined_logs)
-        self.assertIn('exception_class=DatabaseError', joined_logs)
-        self.assertNotIn('status db leak', joined_logs)
-        self.assertNotIn('user4@example.test', joined_logs)
+        self.assertIn(f'submission_id={sub3.pk}', joined_logs)
+        self.assertIn('stage=delivery', joined_logs)
+        self.assertIn('exception_class=none', joined_logs)
+        self.assertNotIn('user3@example.test', joined_logs)
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=True,
@@ -502,442 +454,47 @@ class SiteFlowsTests(TestCase):
         )
         self.assertRedirects(response, '/admin/', fetch_redirect_response=False)
 
-    def test_contact_admin_is_readonly_with_search_filter_and_attempt_history(self):
-        sub_failed = ContactSubmission.objects.create(
-            name='Alice Failed',
+    def test_contact_admin_is_readonly_searchable_and_without_actions(self):
+        sub_kitchen = ContactSubmission.objects.create(
+            name='Alice Kitchen',
             email='alice@example.test',
             message='Kitchen sink repair needed.',
-            status=ContactSubmission.Status.FAILED,
         )
-        ContactNotificationAttempt.objects.create(
-            submission=sub_failed,
-            outcome=ContactNotificationAttempt.Outcome.FAILED,
-            stage=ContactNotificationAttempt.Stage.DELIVERY,
-            exception_class='Timeout',
-        )
-        sub_sent = ContactSubmission.objects.create(
-            name='Bob Sent',
+        ContactSubmission.objects.create(
+            name='Bob Tile',
             email='bob@example.test',
             message='Bathroom tile quote.',
-            status=ContactSubmission.Status.SENT,
         )
 
         self._login_admin('local-admin', 'local-admin-password')
 
         changelist = self.client.get('/admin/ini_app/contactsubmission/')
-        self.assertContains(changelist, 'Alice Failed')
-        self.assertContains(changelist, 'Bob Sent')
-
-        filtered = self.client.get('/admin/ini_app/contactsubmission/?status__exact=failed')
-        self.assertContains(filtered, 'Alice Failed')
-        self.assertNotContains(filtered, 'Bob Sent')
+        self.assertContains(changelist, 'Alice Kitchen')
+        self.assertContains(changelist, 'Bob Tile')
+        self.assertNotContains(changelist, 'name="action"')
 
         searched = self.client.get('/admin/ini_app/contactsubmission/?q=Kitchen')
-        self.assertContains(searched, 'Alice Failed')
-        self.assertNotContains(searched, 'Bob Sent')
+        self.assertContains(searched, 'Alice Kitchen')
+        self.assertNotContains(searched, 'Bob Tile')
 
-        detail = self.client.get(f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/')
+        detail = self.client.get(f'/admin/ini_app/contactsubmission/{sub_kitchen.pk}/change/')
         self.assertEqual(detail.status_code, 200)
-        self.assertContains(detail, 'Timeout')
         self.assertContains(detail, 'Kitchen sink repair needed.')
 
         # Read-only enforcement: add, delete, and edit POST are all forbidden
         self.assertEqual(self.client.get('/admin/ini_app/contactsubmission/add/').status_code, 403)
         self.assertEqual(
-            self.client.get(f'/admin/ini_app/contactsubmission/{sub_failed.pk}/delete/').status_code,
+            self.client.get(f'/admin/ini_app/contactsubmission/{sub_kitchen.pk}/delete/').status_code,
             403,
         )
         edit_post = self.post_form(
-            f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/',
+            f'/admin/ini_app/contactsubmission/{sub_kitchen.pk}/change/',
             {'name': 'Modified'},
-            form_page=f'/admin/ini_app/contactsubmission/{sub_failed.pk}/change/',
+            form_page=f'/admin/ini_app/contactsubmission/{sub_kitchen.pk}/change/',
         )
         self.assertEqual(edit_post.status_code, 403)
-        sub_failed.refresh_from_db()
-        self.assertEqual(sub_failed.name, 'Alice Failed')
-
-    @override_settings(
-        DISABLE_CONTACT_EMAIL=False,
-        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-        DEFAULT_FROM_EMAIL='noreply@example.test',
-        CONTACT_RECIPIENT_EMAIL='leads@example.test',
-    )
-    def test_contact_admin_retry_requires_permission_and_only_retries_failed(self):
-        viewer = get_user_model().objects.create_user(
-            username='staff-viewer',
-            email='viewer@example.test',
-            password='viewer-password',
-            is_staff=True,
-        )
-        view_perms = Permission.objects.filter(
-            codename__in=['view_contactsubmission', 'view_contactnotificationattempt'],
-        )
-        viewer.user_permissions.add(*view_perms)
-
-        sub_failed = ContactSubmission.objects.create(
-            name='Retry Lead',
-            email='retry@example.test',
-            message='Please retry my failed notification.',
-            status=ContactSubmission.Status.FAILED,
-        )
-        sub_sent = ContactSubmission.objects.create(
-            name='Already Sent',
-            email='sent@example.test',
-            message='Already delivered message.',
-            status=ContactSubmission.Status.SENT,
-        )
-        sub_pending = ContactSubmission.objects.create(
-            name='In Flight',
-            email='pending@example.test',
-            message='Currently pending delivery.',
-            status=ContactSubmission.Status.PENDING,
-        )
-        sub_disabled = ContactSubmission.objects.create(
-            name='Preview Lead',
-            email='disabled@example.test',
-            message='Preview disabled submission.',
-            status=ContactSubmission.Status.DISABLED,
-        )
-
-        # Staff without retry permission cannot see or execute retry action
-        self._login_admin('staff-viewer', 'viewer-password')
-        changelist = self.client.get('/admin/ini_app/contactsubmission/')
-        self.assertEqual(changelist.status_code, 200)
-        self.assertNotContains(changelist, 'retry_failed_notifications')
-
-        unauthorized_retry = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'retry_failed_notifications',
-                '_selected_action': [str(sub_failed.pk)],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertIn(unauthorized_retry.status_code, (200, 302, 403))
-        self.assertEqual(len(mail.outbox), 0)
-        sub_failed.refresh_from_db()
-        self.assertEqual(sub_failed.status, ContactSubmission.Status.FAILED)
-
-        # Grant retry permission and verify failed-only retry works
-        retry_perm = Permission.objects.get(codename='retry_contact_notification')
-        viewer.user_permissions.add(retry_perm)
-
-        changelist = self.client.get('/admin/ini_app/contactsubmission/')
-        self.assertContains(changelist, 'retry_failed_notifications')
-
-        with self.assertLogs('ini_app.contact', level='INFO'):
-            retry_response = self.post_form(
-                '/admin/ini_app/contactsubmission/',
-                {
-                    'action': 'retry_failed_notifications',
-                    '_selected_action': [
-                        str(sub_failed.pk),
-                        str(sub_sent.pk),
-                        str(sub_pending.pk),
-                        str(sub_disabled.pk),
-                    ],
-                },
-                form_page='/admin/ini_app/contactsubmission/',
-            )
-        self.assertEqual(retry_response.status_code, 302)
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].reply_to, ['retry@example.test'])
-
-        sub_failed.refresh_from_db()
-        sub_sent.refresh_from_db()
-        sub_pending.refresh_from_db()
-        sub_disabled.refresh_from_db()
-        self.assertEqual(sub_failed.status, ContactSubmission.Status.SENT)
-        self.assertEqual(sub_failed.notification_attempts.count(), 1)
-        self.assertEqual(sub_sent.status, ContactSubmission.Status.SENT)
-        self.assertEqual(sub_pending.status, ContactSubmission.Status.PENDING)
-        self.assertEqual(sub_disabled.status, ContactSubmission.Status.DISABLED)
-
-        # Re-running retry on already-sent or in-flight submission sends no duplicate
-        self.assertIsNone(retry_contact_submission(sub_failed))
-        self.assertIsNone(retry_contact_submission(sub_pending))
-        self.assertEqual(len(mail.outbox), 1)
-
-    @override_settings(
-        DISABLE_CONTACT_EMAIL=True,
-        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-        DEFAULT_FROM_EMAIL='noreply@example.test',
-        CONTACT_RECIPIENT_EMAIL='leads@example.test',
-    )
-    def test_contact_admin_retry_does_not_send_when_email_disabled(self):
-        sub_failed = ContactSubmission.objects.create(
-            name='Disabled Retry',
-            email='disabled-retry@example.test',
-            message='Should stay failed when email disabled.',
-            status=ContactSubmission.Status.FAILED,
-        )
-        self._login_admin('local-admin', 'local-admin-password')
-        response = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'retry_failed_notifications',
-                '_selected_action': [str(sub_failed.pk)],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(len(mail.outbox), 0)
-        sub_failed.refresh_from_db()
-        self.assertEqual(sub_failed.status, ContactSubmission.Status.FAILED)
-
-    @override_settings(
-        DISABLE_CONTACT_EMAIL=False,
-        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-        DEFAULT_FROM_EMAIL='noreply@example.test',
-        CONTACT_RECIPIENT_EMAIL='leads@example.test',
-    )
-    def test_delivery_failure_plus_db_write_failure_logs_both_and_recovers_after_stale_threshold(self):
-        # Delivery fails AND status persistence fails -> submission remains pending,
-        # but both the actual delivery failure and status_update failure are logged.
-        with patch.object(
-            mail.EmailMessage,
-            'send',
-            side_effect=Timeout('private timeout'),
-        ), patch.object(
-            ContactNotificationAttempt.objects,
-            'create',
-            side_effect=DatabaseError('db locked secret'),
-        ):
-            with self.assertLogs('ini_app.contact', level='INFO') as logs:
-                response = self.post_form(
-                    '/send_mail',
-                    {
-                        'name': 'Stuck Lead',
-                        'email': 'stuck@example.test',
-                        'message': 'Delivery and DB status write both failed.',
-                    },
-                )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(mail.outbox), 0)
-
-        submission = ContactSubmission.objects.get(email='stuck@example.test')
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-        joined_logs = '\n'.join(logs.output)
-        self.assertIn(
-            f'submission_id={submission.pk} stage=delivery outcome=failed exception_class=Timeout',
-            joined_logs,
-        )
-        self.assertIn(
-            f'submission_id={submission.pk} stage=status_update outcome=failed exception_class=DatabaseError',
-            joined_logs,
-        )
-        self.assertNotIn('private timeout', joined_logs)
-        self.assertNotIn('db locked secret', joined_logs)
-        self.assertNotIn('stuck@example.test', joined_logs)
-
-        # Fresh pending submission (< 15 min) is protected from recovery.
-        self.assertFalse(recover_stale_pending_submission(submission))
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-
-        # Age the pending submission past 15 minutes and create a fresh pending sibling.
-        stale_time = timezone.now() - timedelta(minutes=16)
-        ContactSubmission.objects.filter(pk=submission.pk).update(updated_at=stale_time)
-        fresh_pending = ContactSubmission.objects.create(
-            name='Fresh Pending',
-            email='fresh@example.test',
-            message='Just submitted, still in flight.',
-            status=ContactSubmission.Status.PENDING,
-        )
-        sent_sub = ContactSubmission.objects.create(
-            name='Already Sent',
-            email='alreadysent@example.test',
-            message='Already delivered.',
-            status=ContactSubmission.Status.SENT,
-        )
-
-        # Staff without retry permission cannot see or run stale-pending recovery.
-        viewer = get_user_model().objects.create_user(
-            username='recovery-viewer',
-            email='rviewer@example.test',
-            password='viewer-password',
-            is_staff=True,
-        )
-        view_perms = Permission.objects.filter(
-            codename__in=['view_contactsubmission', 'view_contactnotificationattempt'],
-        )
-        viewer.user_permissions.add(*view_perms)
-        self._login_admin('recovery-viewer', 'viewer-password')
-
-        changelist = self.client.get('/admin/ini_app/contactsubmission/')
-        self.assertNotContains(changelist, 'mark_stale_pending_failed')
-        unauthorized = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'mark_stale_pending_failed',
-                'confirm_recovery': 'yes',
-                'verified_no_delivery': '1',
-                '_selected_action': [str(submission.pk)],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertIn(unauthorized.status_code, (200, 302, 403))
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-
-        # Grant retry permission and run manual stale-pending recovery.
-        viewer.user_permissions.add(Permission.objects.get(codename='retry_contact_notification'))
-        changelist = self.client.get('/admin/ini_app/contactsubmission/')
-        self.assertContains(changelist, 'mark_stale_pending_failed')
-
-        # Step 1: Initial action renders confirmation page with duplicate warning
-        # and does not mutate status or send email.
-        confirm_page = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'mark_stale_pending_failed',
-                '_selected_action': [
-                    str(submission.pk),
-                    str(fresh_pending.pk),
-                    str(sent_sub.pk),
-                ],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertEqual(confirm_page.status_code, 200)
-        self.assertContains(confirm_page, 'Duplicate notification warning')
-        self.assertContains(confirm_page, 'Stuck Lead')
-        self.assertNotContains(confirm_page, 'Fresh Pending')
-        self.assertEqual(len(mail.outbox), 0)
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-
-        # Step 2: Submitting confirmation without checking operator verification is rejected.
-        unverified = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'mark_stale_pending_failed',
-                'confirm_recovery': 'yes',
-                '_selected_action': [str(submission.pk), str(fresh_pending.pk)],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertEqual(unverified.status_code, 200)
-        self.assertContains(unverified, 'errornote')
-        self.assertEqual(len(mail.outbox), 0)
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-
-        # Step 3: Confirmed + verified recovery marks only stale pending as failed,
-        # protects fresh pending, and sends no email automatically.
-        with self.assertLogs('ini_app.contact', level='ERROR') as recovery_logs:
-            confirmed = self.post_form(
-                '/admin/ini_app/contactsubmission/',
-                {
-                    'action': 'mark_stale_pending_failed',
-                    'confirm_recovery': 'yes',
-                    'verified_no_delivery': '1',
-                    '_selected_action': [
-                        str(submission.pk),
-                        str(fresh_pending.pk),
-                        str(sent_sub.pk),
-                    ],
-                },
-                form_page='/admin/ini_app/contactsubmission/',
-            )
-        self.assertEqual(confirmed.status_code, 302)
-        self.assertEqual(len(mail.outbox), 0)
-        submission.refresh_from_db()
-        fresh_pending.refresh_from_db()
-        sent_sub.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
-        self.assertEqual(fresh_pending.status, ContactSubmission.Status.PENDING)
-        self.assertEqual(sent_sub.status, ContactSubmission.Status.SENT)
-        self.assertIn('StalePendingRecovery', '\n'.join(recovery_logs.output))
-        attempt = submission.notification_attempts.get()
-        self.assertEqual(attempt.stage, ContactNotificationAttempt.Stage.STATUS_UPDATE)
-        self.assertEqual(attempt.outcome, ContactNotificationAttempt.Outcome.FAILED)
-        self.assertEqual(attempt.exception_class, 'StalePendingRecovery')
-
-        # Step 4: Failed-only retry now delivers the recovered submission.
-        with self.assertLogs('ini_app.contact', level='INFO'):
-            retry_response = self.post_form(
-                '/admin/ini_app/contactsubmission/',
-                {
-                    'action': 'retry_failed_notifications',
-                    '_selected_action': [str(submission.pk), str(fresh_pending.pk)],
-                },
-                form_page='/admin/ini_app/contactsubmission/',
-            )
-        self.assertEqual(retry_response.status_code, 302)
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].reply_to, ['stuck@example.test'])
-        submission.refresh_from_db()
-        fresh_pending.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.SENT)
-        self.assertEqual(fresh_pending.status, ContactSubmission.Status.PENDING)
-
-    @override_settings(
-        DISABLE_CONTACT_EMAIL=False,
-        EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-        DEFAULT_FROM_EMAIL='noreply@example.test',
-        CONTACT_RECIPIENT_EMAIL='leads@example.test',
-    )
-    def test_retry_claim_updates_updated_at_and_interrupted_claim_recovers_only_after_stale_threshold(self):
-        old_time = timezone.now() - timedelta(hours=2)
-        submission = ContactSubmission.objects.create(
-            name='Interrupted Retry',
-            email='interrupted@example.test',
-            message='Worker will be interrupted after claiming retry.',
-            status=ContactSubmission.Status.FAILED,
-        )
-        ContactSubmission.objects.filter(pk=submission.pk).update(updated_at=old_time)
-        submission.refresh_from_db()
-
-        before_claim = timezone.now()
-        with patch(
-            'ini_app.contact.notify_contact_submission',
-            side_effect=RuntimeError('simulated worker interruption'),
-        ):
-            with self.assertRaises(RuntimeError):
-                retry_contact_submission(submission)
-
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-        self.assertGreaterEqual(submission.updated_at, before_claim)
-        self.assertEqual(len(mail.outbox), 0)
-
-        # Immediately after claim interruption, updated_at is fresh so recovery is blocked
-        # and failed-only retry skips it.
-        self.assertFalse(recover_stale_pending_submission(submission))
-        self.assertIsNone(retry_contact_submission(submission))
-
-        # Selecting only fresh pending in admin does not open confirmation or mutate status.
-        self._login_admin('local-admin', 'local-admin-password')
-        fresh_only_response = self.post_form(
-            '/admin/ini_app/contactsubmission/',
-            {
-                'action': 'mark_stale_pending_failed',
-                '_selected_action': [str(submission.pk)],
-            },
-            form_page='/admin/ini_app/contactsubmission/',
-        )
-        self.assertEqual(fresh_only_response.status_code, 302)
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.PENDING)
-
-        # After 15+ minutes pass, manual recovery transitions it to failed (no email sent),
-        # and then retry succeeds.
-        ContactSubmission.objects.filter(pk=submission.pk).update(
-            updated_at=timezone.now() - timedelta(minutes=16),
-        )
-        submission.refresh_from_db()
-        with self.assertLogs('ini_app.contact', level='ERROR'):
-            self.assertTrue(recover_stale_pending_submission(submission))
-        self.assertEqual(submission.status, ContactSubmission.Status.FAILED)
-        self.assertEqual(len(mail.outbox), 0)
-
-        with self.assertLogs('ini_app.contact', level='INFO'):
-            outcome = retry_contact_submission(submission)
-        self.assertEqual(outcome, ContactNotificationAttempt.Outcome.SENT)
-        self.assertEqual(len(mail.outbox), 1)
-        submission.refresh_from_db()
-        self.assertEqual(submission.status, ContactSubmission.Status.SENT)
+        sub_kitchen.refresh_from_db()
+        self.assertEqual(sub_kitchen.name, 'Alice Kitchen')
 
     @override_settings(
         DISABLE_CONTACT_EMAIL=False,
@@ -947,32 +504,31 @@ class SiteFlowsTests(TestCase):
         CONTACT_RECIPIENT_EMAIL='office@example.test',
     )
     @patch('requests.Session.send')
-    def test_resend_rejection_then_acceptance_on_manual_retry(self, send):
+    def test_resend_https_delivery_and_rejection(self, send):
         def provider(request, **kwargs):
             response = Response()
             response.request = request
-            response.status_code = 429 if send.call_count == 1 else 200
+            response.status_code = 200 if send.call_count == 1 else 429
             response._content = (
-                b'{"message":"private provider response"}'
-                if response.status_code == 429 else b'{"id":"resend-test-id"}'
+                b'{"id":"resend-test-id"}'
+                if response.status_code == 200
+                else b'{"message":"private provider response"}'
             )
             return response
 
         send.side_effect = provider
-        with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+
+        # 1. Accepted Resend HTTPS delivery sends once with no logs emitted
+        with self.assertNoLogs('ini_app.contact', level='INFO'):
             response = self.post_form('/send_mail', {
-                'name': 'Customer', 'email': 'visitor@example.test',
+                'name': 'Customer One',
+                'email': 'visitor1@example.test',
                 'message': 'Request an estimate.',
             })
         self.assertEqual(response.status_code, 200)
-        lead = ContactSubmission.objects.get()
-        self.assertEqual(lead.status, 'failed')
-        self.assertEqual(lead.notification_attempts.get().provider_message_id, '')
-        for private in ('test-only-key', 'private provider response', 'visitor@example.test'):
-            self.assertNotIn(private, str(logs.output))
-
-        self.assertEqual(retry_contact_submission(lead), 'sent')
-        self.assertEqual(send.call_count, 2)
+        self.assertEqual(response.content, b'')
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(ContactSubmission.objects.filter(email='visitor1@example.test').count(), 1)
         request = send.call_args.args[0]
         self.assertEqual(request.method, 'POST')
         self.assertEqual(request.url, 'https://api.resend.com/emails')
@@ -981,7 +537,21 @@ class SiteFlowsTests(TestCase):
         payload = json.loads(request.body)
         self.assertEqual(payload['from'], 'contact@notifications.iniservices.com')
         self.assertEqual(payload['to'], ['office@example.test'])
-        self.assertEqual(payload['reply_to'], ['visitor@example.test'])
-        attempt = lead.notification_attempts.get(outcome='sent')
-        self.assertEqual(attempt.provider_message_id, 'resend-test-id')
-        self.assertEqual(attempt.get_outcome_display(), 'Accepted by provider')
+        self.assertEqual(payload['reply_to'], ['visitor1@example.test'])
+
+        # 2. Rejected Resend HTTPS response still saves lead, returns 200, and logs sanitized error
+        with self.assertLogs('ini_app.contact', level='ERROR') as logs:
+            response = self.post_form('/send_mail', {
+                'name': 'Customer Two',
+                'email': 'visitor2@example.test',
+                'message': 'Another estimate request.',
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'')
+        self.assertEqual(send.call_count, 2)
+        lead = ContactSubmission.objects.get(email='visitor2@example.test')
+        joined_logs = '\n'.join(logs.output)
+        self.assertIn(f'submission_id={lead.pk}', joined_logs)
+        self.assertIn('stage=delivery', joined_logs)
+        for private in ('test-only-key', 'private provider response', 'visitor2@example.test', 'Customer Two'):
+            self.assertNotIn(private, joined_logs)
