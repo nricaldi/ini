@@ -435,3 +435,305 @@ jobs:
           [ -n "${SMOKE_IMAGE_TAG:-}" ] && docker rmi -f "ini-web:${SMOKE_IMAGE_TAG}" || true
           rm -f .env
           [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
+
+  image-deploy-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      STAGING_SMOKE_PASSWORD: staging-ci-only
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify digest-pinned Compose overlays and ini-deploy.sh validation
+        run: |
+          base="$(mktemp -d "$RUNNER_TEMP/ini-imgdeploy.XXXXXX")"
+          echo "IMG_BASE=$base" >> "$GITHUB_ENV"
+          mkdir -p \
+            "$base/prod/state/staticfiles" "$base/prod/backups" \
+            "$base/staging/state/staticfiles" "$base/staging/backups"
+
+          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$STAGING_SMOKE_PASSWORD")"
+          umask 077
+          cat > deploy/proxy/.env <<ENV
+          PROD_CANONICAL_HOST=www.prod.localhost
+          PROD_REDIRECT_HOST=prod.localhost
+          STAGING_HOST=staging.localhost
+          STAGING_USER=staging
+          STAGING_PASSWORD_HASH='$hash'
+          PROD_STATIC_DIR=$base/prod/state/staticfiles
+          STAGING_STATIC_DIR=$base/staging/state/staticfiles
+          ENV
+          cat > "$base/staging/.env" <<ENV
+          DJANGO_ALLOWED_HOSTS=staging.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          APP_STATE_DIR=$base/staging/state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+          cat > "$base/prod/.env" <<ENV
+          DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          RESEND_API_KEY=ci-dummy-not-sent
+          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
+          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
+          APP_STATE_DIR=$base/prod/state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+
+          sample_digest="sha256:$(printf 'a%.0s' {1..64})"
+          sample_sha="$(printf 'b%.0s' {1..40})"
+          sample_img="ghcr.io/nricaldi/ini@${sample_digest}"
+
+          # Verify APP_IMAGE digest pinning and backward-compatible APP_IMAGE_TAG fallback.
+          APP_IMAGE="$sample_img" docker compose --project-name ini-prod --env-file "$base/prod/.env" \
+            -f compose.yaml -f compose.prod.yaml config --format json |
+            jq -e --arg img "$sample_img" '
+              .services.web as $w |
+              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
+              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
+              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
+              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2"
+            ' > /dev/null
+          APP_IMAGE="$sample_img" docker compose --project-name ini-staging --env-file "$base/staging/.env" \
+            -f compose.yaml -f compose.staging.yaml config --format json |
+            jq -e --arg img "$sample_img" '
+              .services.web as $w |
+              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
+              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
+              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
+              ($w.environment | has("RESEND_API_KEY") | not)
+            ' > /dev/null
+          APP_IMAGE_TAG=legacy-tag docker compose --project-name ini-prod --env-file "$base/prod/.env" \
+            -f compose.yaml -f compose.prod.yaml config --format json |
+            jq -e '.services.web.image == "ini-web:legacy-tag"' > /dev/null
+
+          # Forced-command grammar validation: reject metacharacters, newlines, non-digest refs, wrong repo, extra args.
+          expect_reject() {
+            local desc=$1
+            shift
+            if INI_BASE_DIR="$base" INI_COMPOSE_DIR="$PWD" bash deploy/ini-deploy.sh "$@" 2>/dev/null; then
+              echo "Expected rejection for: $desc" >&2
+              exit 1
+            fi
+          }
+          expect_reject "shell semicolon" staging -- "${sample_img} ${sample_sha};id"
+          expect_reject "subshell metacharacter" staging -- "${sample_img} ${sample_sha} \$(id)"
+          expect_reject "embedded newline" staging -- "$(printf '%s %s\nwhoami' "$sample_img" "$sample_sha")"
+          expect_reject "non-digest tag ref" staging -- "ghcr.io/nricaldi/ini:latest ${sample_sha}"
+          expect_reject "wrong repo" staging -- "ghcr.io/other/ini@${sample_digest} ${sample_sha}"
+          expect_reject "extra argument" staging -- "${sample_img} ${sample_sha} v1.0.0 extra"
+          expect_reject "uppercase digest" staging -- "ghcr.io/nricaldi/ini@sha256:$(printf 'A%.0s' {1..64}) ${sample_sha}"
+          expect_reject "invalid environment" dev -- "${sample_img} ${sample_sha}"
+          expect_reject "missing separator" staging "${sample_img} ${sample_sha}" ""
+
+      - name: Test ini-deploy.sh lock, symlink rejection, lead-preserving rollback, and retention
+        run: |
+          base="$IMG_BASE"
+          proxy_cmd() {
+            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml "$@"
+          }
+          proxy_cmd up -d
+
+          ca_cert="$RUNNER_TEMP/img-proxy-ca.crt"
+          for _ in {1..15}; do
+            if proxy_cmd cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then break; fi
+            sleep 1
+          done
+          test -s "$ca_cert"
+
+          # Start a local loopback registry so ini-deploy.sh executes real digest-pinned docker pulls.
+          docker run -d --name ini-ci-registry -p 127.0.0.1:5000:5000 registry:2
+          for _ in {1..15}; do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then break; fi
+            sleep 1
+          done
+
+          # Build and push distinct immutable images A, B, C, and a malicious symlink-injecting image.
+          docker build -t ini-ci-base:latest .
+          build_and_push() {
+            local tag=$1
+            local ctx
+            ctx="$(mktemp -d "$RUNNER_TEMP/img-${tag}.XXXXXX")"
+            cat > "$ctx/Dockerfile"
+            docker build -t "127.0.0.1:5000/nricaldi/ini:${tag}" "$ctx" >&2
+            docker push "127.0.0.1:5000/nricaldi/ini:${tag}" >&2
+            local repo_digest
+            repo_digest="$(docker inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/nricaldi/ini:${tag}")"
+            docker rmi "127.0.0.1:5000/nricaldi/ini:${tag}" >&2
+            rm -rf -- "$ctx"
+            printf '%s\n' "${repo_digest#*@}"
+          }
+
+          digest_a="$(build_and_push va <<'DOCKER'
+          FROM ini-ci-base:latest
+          LABEL org.ini.ci.version="A"
+          DOCKER
+          )"
+          digest_b="$(build_and_push vb <<'DOCKER'
+          FROM ini-ci-base:latest
+          LABEL org.ini.ci.version="B"
+          DOCKER
+          )"
+          digest_c="$(build_and_push vc <<'DOCKER'
+          FROM ini-ci-base:latest
+          LABEL org.ini.ci.version="C"
+          DOCKER
+          )"
+          digest_bad="$(build_and_push vbad <<'DOCKER'
+          FROM ini-ci-base:latest
+          RUN python3 -c 'import pathlib; p = pathlib.Path("/app/manage.py"); p.write_text(p.read_text() + "\nif \"collectstatic\" in sys.argv:\n    os.symlink(\"/etc/passwd\", os.path.join(os.environ[\"DJANGO_STATIC_ROOT\"], \"cross-env-leak.txt\"))\n")'
+          LABEL org.ini.ci.version="BAD"
+          DOCKER
+          )"
+
+          sha_a="1111111111111111111111111111111111111111"
+          sha_b="2222222222222222222222222222222222222222"
+          sha_c="3333333333333333333333333333333333333333"
+          sha_bad="4444444444444444444444444444444444444444"
+
+          run_deploy() {
+            INI_BASE_DIR="$base" \
+            INI_COMPOSE_DIR="$PWD" \
+            INI_TEST_REGISTRY="127.0.0.1:5000" \
+            INI_DISK_RESERVE_BYTES="67108864" \
+            HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/ini-deploy.sh "$@"
+          }
+
+          # 1. Verify host-wide lock blocks concurrent deploys across environments.
+          (
+            exec 9>"$base/.deploy.lock"
+            flock 9
+            sleep 4
+          ) &
+          lock_pid=$!
+          sleep 0.5
+          if INI_LOCK_TIMEOUT=1 run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a}" 2>"$RUNNER_TEMP/lock.err"; then
+            echo "Expected host-wide lock contention failure" >&2
+            exit 1
+          fi
+          grep -Fq "Timed out waiting for host deploy lock" "$RUNNER_TEMP/lock.err"
+          wait "$lock_pid"
+
+          # 2. Prod bootstrap deploy (INI_SKIP_PUBLIC_TLS=1) + routine HTTPS deploy.
+          INI_SKIP_PUBLIC_TLS=1 run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} v2.0.1-a"
+          run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} v2.0.1-b"
+          compgen -G "$base/prod/backups/db.*.${sha_b:0:12}.sqlite3" > /dev/null
+          grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=0" "$base/prod/current/metadata"
+          grep -Fxq "PHASE=deployed" "$base/prod/current/metadata"
+          grep -Fxq "ghcr.io/nricaldi/ini@${digest_a}" "$base/prod/verified-digests"
+          grep -Fxq "ghcr.io/nricaldi/ini@${digest_b}" "$base/prod/verified-digests"
+
+          # 3. Staging deploy of version A, then verify cross-environment symlink injection is rejected.
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} staging-a"
+          staging_static_inode="$(stat -c '%i' "$base/staging/state/staticfiles")"
+          staging_current_before="$(readlink -f "$base/staging/current")"
+
+          if run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_bad} ${sha_bad} bad-symlink" 2>"$RUNNER_TEMP/symlink.err"; then
+            echo "Expected symlink injection in staticfiles to be rejected" >&2
+            exit 1
+          fi
+          grep -Fq "symlink rejected in static output" "$RUNNER_TEMP/symlink.err"
+          test "$(readlink -f "$base/staging/current")" = "$staging_current_before"
+          test "$(stat -c '%i' "$base/staging/state/staticfiles")" = "$staging_static_inode"
+          test ! -e "$base/staging/state/staticfiles/cross-env-leak.txt"
+          test ! -L "$base/staging/state/staticfiles/cross-env-leak.txt"
+          failed_rel="$(grep -l '^PHASE=failed_collecting_static$' "$base/staging/releases/"*/metadata | head -n 1)"
+          test -n "$failed_rel"
+          failed_rel_dir="$(dirname "$failed_rel")"
+
+          # 4. Lead-preserving rollback test:
+          #    version A -> version B -> submit real contact lead through Caddy -> rollback to version A.
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} staging-a2"
+          id_a="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/nricaldi/ini@${digest_a}")"
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} staging-b"
+          id_b="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/nricaldi/ini@${digest_b}")"
+          cid_staging="$(docker ps -q --filter label=com.docker.compose.project=ini-staging --filter label=com.docker.compose.service=web)"
+          test "$(docker inspect --format '{{.Image}}' "$cid_staging")" = "$id_b"
+
+          curl_proxy() {
+            curl --max-time 5 --resolve staging.localhost:443:127.0.0.1 "$@"
+          }
+          staging_cookies="$RUNNER_TEMP/img-staging-cookies"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            --cookie-jar "$staging_cookies" https://staging.localhost/ -o /dev/null
+          staging_csrf="$(awk '$6 == "csrftoken" {print $7}' "$staging_cookies")"
+          test -n "$staging_csrf"
+          lead_body="$RUNNER_TEMP/lead-body"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            --cookie "$staging_cookies" --header 'Origin: https://staging.localhost' \
+            --data-urlencode "csrfmiddlewaretoken=$staging_csrf" \
+            --data 'name=Rollback+Lead&email=rollback%40example.test&message=Preserve+me+across+rollback' \
+            https://staging.localhost/send_mail -o "$lead_body"
+          test ! -s "$lead_body"
+
+          # Roll back to version A via ini-deploy.sh and verify version A is running with the lead intact once.
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} rollback-a"
+          cid_staging="$(docker ps -q --filter label=com.docker.compose.project=ini-staging --filter label=com.docker.compose.service=web)"
+          test "$(docker inspect --format '{{.Image}}' "$cid_staging")" = "$id_a"
+          grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=1" "$base/staging/current/metadata"
+          python3 - "$base/staging/state/db.sqlite3" <<'PY'
+          import sqlite3, sys
+          rows = sqlite3.connect(sys.argv[1]).execute(
+              "SELECT name, email, message FROM ini_app_contactsubmission"
+          ).fetchall()
+          assert len(rows) == 1, f"Expected exactly 1 ContactSubmission row, got {len(rows)}: {rows}"
+          assert rows[0] == ("Rollback Lead", "rollback@example.test", "Preserve me across rollback"), rows[0]
+          PY
+
+          # 5. Retention test: preserve rollback/lead files, failed release dir, current + previous across both envs,
+          #    and prune images no longer referenced by either environment.
+          touch "$base/prod/backups/db.rollback.20260101T000000Z.sqlite3"
+          touch "$base/prod/backups/post-cutover-leads.20260101T000000Z.csv"
+
+          # Prod: current=C, previous=B; Staging: current=A, previous=B -> A, B, C all protected.
+          run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_c} ${sha_c} prod-c"
+          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_a}" >/dev/null
+          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_b}" >/dev/null
+          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_c}" >/dev/null
+
+          # Advance staging to C then B so neither env references A in current/previous/running.
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_c} ${sha_c} staging-c"
+          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} staging-b2"
+          if docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_a}" >/dev/null 2>&1; then
+            echo "Expected unused image A to be pruned by retention" >&2
+            exit 1
+          fi
+          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_b}" >/dev/null
+          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_c}" >/dev/null
+          test -f "$base/prod/backups/db.rollback.20260101T000000Z.sqlite3"
+          test -f "$base/prod/backups/post-cutover-leads.20260101T000000Z.csv"
+          test -d "$failed_rel_dir"
+
+      - name: Show image-deploy diagnostics
+        if: failure()
+        run: |
+          docker ps -a || true
+          docker images || true
+          if [ -n "${IMG_BASE:-}" ]; then
+            ls -la "$IMG_BASE/prod/releases" "$IMG_BASE/staging/releases" || true
+          fi
+
+      - name: Clean up image-deploy smoke resources
+        if: always()
+        run: |
+          for project in ini-prod ini-staging; do
+            cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            [ -n "$cids" ] && docker rm -f $cids || true
+          done
+          docker rm -f ini-ci-registry || true
+          if [ -f deploy/proxy/.env ]; then
+            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
+            rm -f deploy/proxy/.env
+          fi
+          docker rmi -f ini-ci-base:latest || true
+          [ -n "${IMG_BASE:-}" ] && rm -rf -- "$IMG_BASE" || true
