@@ -136,12 +136,16 @@ remain intact as a break-glass fallback.
 
 ### 1. Unprivileged deploy accounts (not in `docker`)
 
-Create separate locked accounts for staging and prod. Do **not** add either
-account to the `docker` or `sudo` groups:
+Create separate password-locked accounts for staging and prod using `/bin/sh` as
+their login shell. OpenSSH invokes `authorized_keys` forced `command="..."`
+entries through the user's login shell, so `/usr/sbin/nologin` would exit before
+running the wrapper; confinement is enforced by root-owned
+`/etc/ssh/authorized_keys/%u`, `restrict`, and `PasswordAuthentication no`. Do
+**not** add either account to the `docker` or `sudo` groups:
 
 ```sh
-sudo useradd --system --create-home --shell /usr/sbin/nologin ini-deploy-staging
-sudo useradd --system --create-home --shell /usr/sbin/nologin ini-deploy-prod
+sudo useradd --system --create-home --shell /bin/sh ini-deploy-staging
+sudo useradd --system --create-home --shell /bin/sh ini-deploy-prod
 ```
 
 ### 2. Root-owned scripts, wrappers, and host-managed Compose files
@@ -221,7 +225,19 @@ Match User ini-deploy-staging,ini-deploy-prod
     X11Forwarding no
 ```
 
-### 5. First-deploy bootstrap behavior
+Verify the forced-command confinement from a workstation holding the deploy key:
+
+```sh
+# 1. Interactive shell and arbitrary commands must be rejected by ini-deploy (exit 2):
+ssh -T ini-deploy-staging@<host> 'id'
+ssh -T ini-deploy-staging@<host>
+
+# 2. A valid digest-pinned deploy command reaches /usr/local/sbin/ini-deploy-staging:
+ssh -T ini-deploy-staging@<host> \
+  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> <optional-tag>"
+```
+
+### 5. First-deploy bootstrap behavior & staging healthcheck credentials
 
 When deploying an environment for the first time (no `/srv/ini/<env>/current`
 symlink and no existing `state/db.sqlite3`):
@@ -229,9 +245,14 @@ symlink and no existing `state/db.sqlite3`):
 - `ini-deploy` sees no running `web` container and no non-empty `db.sqlite3`,
   records `BACKUP_FILE=` and `PREDEPLOY_MAX_CONTACT_ID=0` in the release
   `metadata`, runs `migrate --noinput` to initialize SQLite, validates and
-  publishes `staticfiles/` owned `root:root` (`0755`/`0644`, non-writable by the
-  runtime `web` container), starts `web`, runs the container health probe, and
-  promotes `current`.
+  publishes `staticfiles/` owned `root:root` (`0755`/`0644`, mounted read-only
+  at `/state/staticfiles` inside `web`), starts `web`, runs the container health
+  probe, and promotes `current`.
+- On staging, configure `STAGING_HEALTHCHECK_USER` and
+  `STAGING_HEALTHCHECK_PASSWORD` in `/srv/ini/staging/.env` (host-only; not
+  forwarded into the `web` container) so `ini-deploy` verifies both
+  unauthenticated `401` + `X-Robots-Tag: noindex, nofollow` and authenticated
+  `200` responses for `/` and `/static/style/index.css` through Caddy.
 - For an initial production deploy **before** public DNS/ACME TLS is active, run
   directly on the host as root with `INI_SKIP_PUBLIC_TLS=1`:
 
@@ -247,17 +268,41 @@ database schema migration **and** live traffic already hit the new release (so
 `db.sqlite3` may contain `ContactSubmission` rows created after the predeploy
 backup).
 
-1. **Identify the failed/current release metadata** (never `source` this file):
+### 1. Identify the correct metadata source (never `source` metadata files)
+
+The metadata location depends on whether `ini-deploy` promoted `current` before
+you rolled back:
+
+- **Failed-cutover recovery (failure occurred before promotion)**:
+  - `/srv/ini/prod/current` still points to the **last verified release**.
+  - Read `BACKUP_FILE` and `PREDEPLOY_MAX_CONTACT_ID` from the **failed
+    attempt's release dir** (printed by `ini-deploy` on failure as
+    `Failed release dir: /srv/ini/prod/releases/<ts>-<sha>.<rand>`).
+  - Read the rollback target (`IMAGE_REF`, `REVISION`) from
+    `/srv/ini/prod/current/metadata`.
 
 ```sh
-cat /srv/ini/prod/current/metadata
-# Note BACKUP_FILE, PREDEPLOY_MAX_CONTACT_ID, and the previous verified IMAGE_REF
-cat /srv/ini/prod/previous/metadata
+cat /srv/ini/prod/releases/<failed-release-dir>/metadata   # BACKUP_FILE, PREDEPLOY_MAX_CONTACT_ID
+cat /srv/ini/prod/current/metadata                         # rollback target IMAGE_REF, REVISION
 ```
 
-2. **Stop writers under the host deploy lock, take a consistent live SQLite
-   snapshot, and perform a schema-aware lead export with row-count and SHA-256
-   verification**:
+- **Post-promotion rollback (new release already promoted to `current`)**:
+  - Read `BACKUP_FILE` and `PREDEPLOY_MAX_CONTACT_ID` from
+    `/srv/ini/prod/current/metadata`.
+  - Read the rollback target (`IMAGE_REF`, `REVISION`) from
+    `/srv/ini/prod/previous/metadata`.
+
+```sh
+cat /srv/ini/prod/current/metadata    # BACKUP_FILE, PREDEPLOY_MAX_CONTACT_ID
+cat /srv/ini/prod/previous/metadata   # rollback target IMAGE_REF, REVISION
+```
+
+### 2. Hold `/srv/ini/.deploy.lock` continuously across stop, snapshot/export, restore, and lead reconciliation
+
+Hold `/srv/ini/.deploy.lock` in a **single continuous locked shell** from
+stopping writers through live snapshot/export, off-host copy verification,
+WAL/SHM cleanup + predeploy backup restore, and lead re-import so no concurrent
+deploy or container can write to `db.sqlite3` between export and replacement:
 
 ```sh
 sudo flock -w 300 /srv/ini/.deploy.lock bash -euo pipefail -c '
@@ -265,17 +310,22 @@ sudo flock -w 300 /srv/ini/.deploy.lock bash -euo pipefail -c '
   env_name="prod"
   base="/srv/ini/${env_name}"
   db="${base}/state/db.sqlite3"
-  predeploy_max_id="<PREDEPLOY_MAX_CONTACT_ID>"   # from release metadata
+  backup="<BACKUP_FILE>"                          # from Step 1
+  predeploy_max_id="<PREDEPLOY_MAX_CONTACT_ID>"   # from Step 1
+  app_uid="$(awk -F= '\''$1=="APP_UID"{print $2}'\'' "${base}/.env")"
+  app_gid="$(awk -F= '\''$1=="APP_GID"{print $2}'\'' "${base}/.env")"
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   snap="${base}/backups/db.rollback.${ts}.sqlite3"
   csv="${base}/backups/post-cutover-leads.${ts}.csv"
   sha_file="${base}/backups/post-cutover-leads.${ts}.sha256"
 
+  # A. Stop writers and assert zero running web containers.
   ids=$(docker ps -q --filter label=com.docker.compose.project=ini-${env_name} --filter label=com.docker.compose.service=web)
   [ -z "$ids" ] || docker stop $ids
   ids=$(docker ps -q --filter label=com.docker.compose.project=ini-${env_name} --filter label=com.docker.compose.service=web)
   test -z "$ids"
 
+  # B. Consistent live SQLite .backup() + schema-aware lead export.
   python3 - "$db" "${snap}.new" "$csv" "$predeploy_max_id" <<'\''PY'\''
 import csv, sqlite3, sys
 from contextlib import closing
@@ -301,27 +351,14 @@ PY
 
   mv -- "${snap}.new" "$snap"
   sha256sum "$snap" "$csv" | tee "$sha_file"
-'
-```
+  sha256sum -c "$sha_file"
 
-   Copy `db.rollback.<ts>.sqlite3`, `post-cutover-leads.<ts>.csv`, and
-   `post-cutover-leads.<ts>.sha256` off-host (`scp`) and verify `sha256sum -c`
-   and the exported row count before touching `db.sqlite3`.
+  # C. Pause while holding .deploy.lock so you can scp $snap, $csv, and $sha_file
+  #    off-host and verify row count + sha256sum -c locally before replacing db.sqlite3.
+  read -r -p "Copy $snap, $csv, and $sha_file off-host and verify checksums. Type RESTORE to continue: " confirm
+  test "$confirm" = "RESTORE"
 
-3. **Clean WAL/SHM sidecars and restore the predeploy SQLite backup** (still
-   with zero running `web` containers, under `/srv/ini/.deploy.lock`):
-
-```sh
-sudo flock -w 300 /srv/ini/.deploy.lock bash -euo pipefail -c '
-  umask 077
-  db="/srv/ini/prod/state/db.sqlite3"
-  backup="<BACKUP_FILE>"   # from release metadata
-  app_uid="$(awk -F= '\''$1=="APP_UID"{print $2}'\'' /srv/ini/prod/.env)"
-  app_gid="$(awk -F= '\''$1=="APP_GID"{print $2}'\'' /srv/ini/prod/.env)"
-
-  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
-  test -z "$ids"
-
+  # D. Clean WAL/SHM sidecars and restore the predeploy SQLite backup.
   rm -f -- "${db}-wal" "${db}-shm"
   python3 - "$backup" "${db}.restore" <<'\''PY'\''
 import sqlite3, sys
@@ -333,34 +370,16 @@ PY
   chmod 0640 "${db}.restore"
   mv -f -- "${db}.restore" "$db"
   rm -f -- "${db}-wal" "${db}-shm"
-'
-```
 
-4. **Start the previous verified image via `ini-deploy`** (which republishes
-   matching static files, verifies health, and updates `current`):
-
-```sh
-sudo /usr/local/sbin/ini-deploy prod -- \
-  "<PREVIOUS_IMAGE_REF> <PREVIOUS_REVISION> rollback"
-```
-
-5. **Reconcile and re-import exported leads**:
-   - Inspect `post-cutover-leads.<ts>.csv` against delivered Resend emails to
-     confirm whether any lead notification was missed.
-   - Re-import rows into the restored `db.sqlite3` inside a single transaction
-     (preserving original `created_at` and avoiding duplicate `id`s; insert only
-     the columns present in the restored schema):
-
-```sh
-sudo flock -w 300 /srv/ini/.deploy.lock python3 - \
-  /srv/ini/prod/state/db.sqlite3 /srv/ini/prod/backups/post-cutover-leads.<ts>.csv <<'PY'
+  # E. Re-import exported leads into the restored DB inside a single transaction
+  #    before any writer starts (preserving created_at and avoiding duplicates).
+  python3 - "$db" "$csv" <<'\''PY'\''
 import csv, sqlite3, sys
 from contextlib import closing
 
 db_path, csv_path = sys.argv[1], sys.argv[2]
 with open(csv_path, newline="", encoding="utf-8") as fh:
-    reader = csv.DictReader(fh)
-    rows = list(reader)
+    rows = list(csv.DictReader(fh))
 
 with closing(sqlite3.connect(db_path)) as conn:
     target_cols = [c for c in ("name", "email", "message", "created_at")
@@ -369,13 +388,26 @@ with closing(sqlite3.connect(db_path)) as conn:
     sql = f"INSERT INTO ini_app_contactsubmission ({', '.join(target_cols)}) VALUES ({placeholders})"
     with conn:
         for row in rows:
-            # Skip if an identical (name, email, message, created_at) row already exists.
             exists = conn.execute(
                 "SELECT 1 FROM ini_app_contactsubmission WHERE name=? AND email=? AND message=? AND created_at=?",
                 (row["name"], row["email"], row["message"], row["created_at"]),
             ).fetchone()
             if not exists:
                 conn.execute(sql, [row[c] for c in target_cols])
-    print(f"Reconciled {len(rows)} exported lead(s).")
+    print(f"Reconciled {len(rows)} exported lead(s) into restored DB.")
 PY
+'
+```
+
+### 3. Start the rollback target image via `ini-deploy`
+
+Once the locked restore and lead reconciliation finish, deploy the rollback
+target (`IMAGE_REF` and `REVISION` from Step 1) via `ini-deploy` (which
+republishes matching static files, verifies health, and updates `current`), and
+inspect `post-cutover-leads.<ts>.csv` against delivered Resend emails to confirm
+no lead notification was missed:
+
+```sh
+sudo /usr/local/sbin/ini-deploy prod -- \
+  "<ROLLBACK_IMAGE_REF> <ROLLBACK_REVISION> rollback"
 ```
