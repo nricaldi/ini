@@ -38,6 +38,19 @@ jobs:
           docker compose run --rm web python manage.py migrate --noinput
           docker compose run --rm web python manage.py collectstatic --noinput
 
+      - name: Scan built image contents
+        run: |
+          image="$(docker compose config --images | head -n 1)"
+          test -n "$image"
+          docker run --rm --entrypoint sh "$image" -c '
+            matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"
+            if [ -n "$matches" ]; then
+              echo "Forbidden files found in image /app:" >&2
+              printf "%s\n" "$matches" >&2
+              exit 1
+            fi
+          '
+
       - name: Start Gunicorn and verify HTTP routes
         run: |
           docker compose up -d --no-build web
@@ -793,3 +806,208 @@ jobs:
           fi
           docker rmi -f ini-ci-base:latest || true
           [ -n "${IMG_BASE:-}" ] && rm -rf -- "$IMG_BASE" || true
+
+  publish-image:
+    needs: [compose-smoke, preview-smoke, shared-proxy-smoke, image-deploy-smoke]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-publish
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      image_digest: ${{ steps.publish_result.outputs.image_digest }}
+      tree_sha: ${{ steps.meta.outputs.tree_sha }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      reused: ${{ steps.publish_result.outputs.reused }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute immutable image metadata
+        id: meta
+        run: |
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          full_sha="${GITHUB_SHA}"
+          short_sha="${GITHUB_SHA:0:12}"
+          {
+            echo "image_repo=ghcr.io/nricaldi/ini"
+            echo "tree_sha=${tree_sha}"
+            echo "commit_sha=${full_sha}"
+            echo "full_sha=${full_sha}"
+            echo "short_sha=${short_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for existing tree manifest
+        id: inspect
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
+        run: |
+          tree_ref="${IMAGE_REPO}:tree-${TREE_SHA}"
+          set +e
+          inspect_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tree_ref" 2>&1)"
+          inspect_rc=$?
+          set -e
+
+          if [ "$inspect_rc" -eq 0 ]; then
+            digest="$(printf '%s' "$inspect_out" | tr -d '[:space:]')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected digest format from imagetools inspect for ${tree_ref}: ${inspect_out}" >&2
+              exit 1
+            fi
+            echo "Found existing manifest for ${tree_ref}: ${digest}"
+            {
+              echo "exists=true"
+              echo "digest=${digest}"
+            } >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$inspect_out" | grep -qiE 'not found|manifest unknown|manifest_unknown|name_unknown'; then
+            echo "No existing manifest for ${tree_ref}; proceeding with build."
+            {
+              echo "exists=false"
+              echo "digest="
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "Registry inspect failed for ${tree_ref} (exit ${inspect_rc}):" >&2
+            printf '%s\n' "$inspect_out" >&2
+            exit 1
+          fi
+
+      - name: Attach commit SHA tags to existing manifest
+        id: reuse
+        if: steps.inspect.outputs.exists == 'true'
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          SOURCE_DIGEST: ${{ steps.inspect.outputs.digest }}
+          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          source_ref="${IMAGE_REPO}@${SOURCE_DIGEST}"
+          docker buildx imagetools create --prefer-index=false \
+            -t "${IMAGE_REPO}:sha-${FULL_SHA}" \
+            -t "${IMAGE_REPO}:sha-${SHORT_SHA}" \
+            "$source_ref"
+
+          for tag in "sha-${FULL_SHA}" "sha-${SHORT_SHA}"; do
+            actual="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${tag}" | tr -d '[:space:]')"
+            if [ "$actual" != "$SOURCE_DIGEST" ]; then
+              echo "Digest mismatch after tagging ${IMAGE_REPO}:${tag}: expected ${SOURCE_DIGEST}, got ${actual}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build image locally for content safety scan
+        if: steps.inspect.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ini-publish-scan:local
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Scan built image contents before push
+        if: steps.inspect.outputs.exists != 'true'
+        run: |
+          scan_rc=0
+          docker run --rm --entrypoint sh ini-publish-scan:local -c '
+            matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"
+            if [ -n "$matches" ]; then
+              echo "Forbidden files found in image /app:" >&2
+              printf "%s\n" "$matches" >&2
+              exit 1
+            fi
+          ' || scan_rc=$?
+          docker rmi -f ini-publish-scan:local || true
+          exit "$scan_rc"
+
+      - name: Push immutable image to GHCR
+        id: build_push
+        if: steps.inspect.outputs.exists != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.meta.outputs.image_repo }}:tree-${{ steps.meta.outputs.tree_sha }}
+            ${{ steps.meta.outputs.image_repo }}:sha-${{ steps.meta.outputs.full_sha }}
+            ${{ steps.meta.outputs.image_repo }}:sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Record published digest and write summary
+        id: publish_result
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+          REUSED: ${{ steps.inspect.outputs.exists }}
+          REUSED_DIGEST: ${{ steps.inspect.outputs.digest }}
+          PUSHED_DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          if [ "$REUSED" = "true" ]; then
+            digest="$REUSED_DIGEST"
+            reused="true"
+          else
+            digest="$PUSHED_DIGEST"
+            reused="false"
+          fi
+
+          digest="$(printf '%s' "$digest" | tr -d '[:space:]')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved digest: ${digest}" >&2
+            exit 1
+          fi
+
+          image_digest="${IMAGE_REPO}@${digest}"
+          {
+            echo "image_digest=${image_digest}"
+            echo "reused=${reused}"
+          } >> "$GITHUB_OUTPUT"
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### GHCR Image Publish"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| \`image_digest\` | \`${image_digest}\` |"
+            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
+            echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
+            echo "| \`reused\` | \`${reused}\` |"
+            echo "| Workflow run | ${run_url} |"
+          } >> "$GITHUB_STEP_SUMMARY"
