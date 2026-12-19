@@ -1,0 +1,55 @@
+services:
+  web:
+    ports: !reset []
+    env_file: !reset []
+    environment:
+      DJANGO_DEBUG: '0'
+      DJANGO_ALLOWED_HOSTS: ${PREVIEW_HOST:?Set PREVIEW_HOST}
+      DJANGO_SECRET_KEY: ${PREVIEW_SECRET_KEY:?Set PREVIEW_SECRET_KEY}
+      DJANGO_DISABLE_CONTACT_EMAIL: '1'
+      DJANGO_TRUSTED_PROXIES: ${PREVIEW_PROXY_IP:-172.30.250.2}
+    volumes: !override
+      - type: bind
+        source: ${PREVIEW_STATE_DIR:?Set PREVIEW_STATE_DIR}
+        target: /state
+        bind:
+          create_host_path: false
+    networks:
+      - app
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - web
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      PREVIEW_HOST: ${PREVIEW_HOST:?Set PREVIEW_HOST}
+      PREVIEW_USER: ${PREVIEW_USER:?Set PREVIEW_USER}
+      PREVIEW_PASSWORD_HASH: ${PREVIEW_PASSWORD_HASH:?Set PREVIEW_PASSWORD_HASH}
+    volumes:
+      - ./deploy/preview/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${PREVIEW_STATE_DIR:?Set PREVIEW_STATE_DIR}/staticfiles:/srv/static:ro
+      - ${PREVIEW_STATE_DIR:?Set PREVIEW_STATE_DIR}/media:/srv/media:ro
+      - tls-data:/data
+      - proxy-config:/config
+    networks:
+      edge:
+      app:
+        ipv4_address: ${PREVIEW_PROXY_IP:-172.30.250.2}
+
+networks:
+  edge:
+  app:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${PREVIEW_APP_SUBNET:-172.30.250.0/28}
+          ip_range: ${PREVIEW_APP_IP_RANGE:-172.30.250.8/29}
+          gateway: ${PREVIEW_APP_GATEWAY:-172.30.250.1}
+
+volumes:
+  tls-data:
+  proxy-config:

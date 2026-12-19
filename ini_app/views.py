@@ -1,12 +1,16 @@
-from django.shortcuts import render, redirect
-from django.http import HttpResponse
-from .models import Testimonial
-from .models import Image
-import os
-import smtplib
-
-EMAIL_ADDRESS = os.environ.get('EMAIL_USER')
-EMAIL_PASSWORD = os.environ.get('EMAIL_PASS')
+from django.conf import settings
+from django.shortcuts import render
+from django.http import HttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_POST
+from .contact import (
+    is_contact_rate_limited,
+    log_contact_error,
+    notify_contact_submission,
+)
+from .forms import ContactForm
+from .gallery import GALLERY_IMAGES
+from .models import ContactSubmission, Testimonial
 
 # Create your views here.
 def index(request): 
@@ -23,55 +27,60 @@ def index(request):
         
 
     context = {
-        "last_three": last_three
+        "last_three": last_three,
+        "contact_email_disabled": settings.DISABLE_CONTACT_EMAIL,
     }
 
     return render(request, "index.html", context)
 
 def create_review(request):
-    if request.method == 'POST':
-        name = request.POST.get('name')
-        rating = request.POST.get('rating')
-        message = request.POST.get('message')
-        
-        review = Testimonial(name=name, rating=rating, message=message)
-        review.save()
+    return JsonResponse(
+        {'error': 'Public testimonial submissions are currently disabled.'},
+        status=403,
+    )
 
+@require_POST
+@csrf_protect
+def send_mail(request):
+    if is_contact_rate_limited(request):
+        return JsonResponse(
+            {'error': 'Too many messages sent. Please wait a few minutes and try again.'},
+            status=429,
+            headers={'Retry-After': str(settings.CONTACT_RATE_LIMIT_WINDOW)},
+        )
+
+    if request.POST.get('website', '').strip():
         return HttpResponse()
-    else: 
-        return HttpResponse()
 
-def send_mail(request, method="POST"):
+    form = ContactForm(request.POST)
+    if not form.is_valid():
+        errors = [
+            message
+            for field_errors in form.errors.values()
+            for message in field_errors
+        ]
+        return JsonResponse({'errors': errors}, status=400)
 
-    with smtplib.SMTP('smtp.gmail.com', 587) as smtp:
-        smtp.ehlo()
-        smtp.starttls()
-        smtp.ehlo()
+    try:
+        submission = ContactSubmission.objects.create(**form.cleaned_data)
+    except Exception as exc:
+        log_contact_error(
+            submission_id='none',
+            stage='save',
+            exception_class=type(exc).__name__,
+        )
+        return JsonResponse(
+            {'error': 'We could not save your message right now. Please try again later.'},
+            status=500,
+        )
 
-        smtp.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-
-        name = request.POST['name']
-        email = request.POST['email']
-        message = request.POST['message']
-
-        subject = 'INI SERVICES CONTACT FORM'
-        body = f'Name: {name} \nEmail: {email} \nMessage: {message}'
-
-        msg = f'Subject: {subject}\n\n{body}'
-
-        receiver = 'nricaldi.nr@gmail.com'
-
-        smtp.sendmail(EMAIL_ADDRESS, receiver, msg)
-
-    # return redirect("/")
+    notify_contact_submission(submission)
     return HttpResponse()
 
 
 def gallery(request):
-    all_images = Image.objects.all().order_by("-created_at")
-
     context = {
-        "all_images": all_images
+        "all_images": GALLERY_IMAGES,
     }
 
     return render(request, "gallery.html", context)

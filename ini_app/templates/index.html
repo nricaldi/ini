@@ -1,37 +1,23 @@
+{% extends "base.html" %}
 {% load static %}
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+{% block title %}INI Services{% endblock %}
+
+{% block extra_head %}
     <meta name="description" content="We are the most professional home improvement service in the DC Maryland Virgina area. Contact us today to receive a free quote.">
     <meta name="keywords" content="Home Improvement, Handyman, Construction, Remodel, Repair, Home Remodel, Home Repair">
-    <link rel="stylesheet" href="{% static 'style/index.css' %}">
     <script src="https://kit.fontawesome.com/7e3e6f27d8.js" crossorigin="anonymous"></script>
-    <title>INI Services</title>
-</head>
-<body>
-    <header id="home">
-        <nav id="nav">
+{% endblock %}
 
-            <img src="{% static 'img/logo-gray.svg' %}" alt="logo" class="logo">
-
-            <div class="hamburger">
-                <div class="line"></div>
-                <div class="line"></div>
-                <div class="line"></div>
-            </div>
-        
-            <ul class="nav-links">
+{% block nav_links %}
                 <li><a href="#">Home</a></li>
                 <li><a href="#about">About</a></li>
                 <li><a href="#services">Services</a></li>
                 <li><a href="/gallery">Gallery</a></li>
                 <li><a href="#contact">Contact</a></li>
-            </ul>
-        </nav>
-    </header>
+{% endblock %}
 
+{% block content %}
     <section class="hero" id="bg">
         <div id="heading">
             <h1 class="anim1">We build <span>your</span> dreams</h1>
@@ -39,7 +25,7 @@
         </div>
     </section>
 
-    <section id="about">
+    <section id="about" tabindex="-1">
         <div class="about-grid">
 
             <div class="about-image"></div>
@@ -53,16 +39,16 @@
             <div class="red">
                 <div>
                     <h4>Call For a free Quote:</h4>
-                    <h4 class="number">(703) - 582 - 9734</h4>
+                    <h4 class="number"><a href="tel:+1-703-582-9734">(703)-582-9734</a></h4>
                 </div>
             </div>
             
             <a href="#contact" class="message"><button class="btn btn-light">Message Us</button></a>
     </section>
         
-    <div class="carousel" id="services">
+    <div class="carousel" id="services" tabindex="-1">
         <h2>Our <span>Services</span></h2>
-        <button class="carousel__button carousel__button--left hidden"> 
+        <button type="button" class="carousel__button carousel__button--left hidden" aria-label="Previous service">
             <img src="{% static 'img/arrow-left.svg' %}" alt="">
         </button>
 
@@ -233,18 +219,18 @@
             </ul>
         </div>
 
-        <button class="carousel__button carousel__button--right"> 
+        <button type="button" class="carousel__button carousel__button--right" aria-label="Next service">
             <img src="{% static 'img/arrow-right.svg' %}" alt="">
         </button>
 
         <div class="carousel__nav">
-            <button class="carousel__indicator current-slide"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
-            <button class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 1" class="carousel__indicator current-slide"></button>
+            <button type="button" aria-label="Show service 2" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 3" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 4" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 5" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 6" class="carousel__indicator"></button>
+            <button type="button" aria-label="Show service 7" class="carousel__indicator"></button>
         </div>
 
 
@@ -304,37 +290,7 @@
             {% endfor %}
         </div>
 
-        <div class="review-form">
-            <h2>Leave a review</h2>
-
-            <div id="review_results"></div>
-            <form action="/create_review" method="post" id="review-form">
-                {% csrf_token %} 
-                <p class="review-name">
-                    <input type="text" name="name" placeholder="Name" id="review-name"></input>
-                </p>
-
-                <div class="review-rating">
-                    <select name="rating" id="review-rating">
-                        <option value="1">&#9733;&#9734;&#9734;&#9734;&#9734;</option>
-                        <option value="2">&#9733;&#9733;&#9734;&#9734;&#9734;</option>
-                        <option value="3">&#9733;&#9733;&#9733;&#9734;&#9734;</option>
-                        <option value="4">&#9733;&#9733;&#9733;&#9733;&#9734;</option>
-                        <option value="5" selected>&#9733;&#9733;&#9733;&#9733;&#9733;</option>
-                    </select>
-
-                </div>
-
-                <p class="full">
-                    <textarea name="message" rows="5" placeholder="Message" id="review-message"></textarea>
-                </p>
-
-                <p class="button">
-                    <button type="submit" class="btn btn-red">Submit</button>
-                </p> 
-
-            </form>
-        </div>
+        {# Public testimonial submissions are disabled until spam protection and moderation are added. #}
 
     </section>
 
@@ -350,40 +306,49 @@
                 <p>Tell us your problem.</p>
             </div>
             <div class="step">
-                <img src="{% static '/img/hammer-icon.svg' %}" alt="hammer">
+                <img src="{% static 'img/hammer-icon.svg' %}" alt="hammer">
                 <p>We fix your problem.</p>
             </div>
         </div>
     </section>
 
-    <section id="contact">
+    <section id="contact" tabindex="-1">
         <div class="contact-grid">
             <div class="reach-us">
                 <div class="black-bar"></div>
                 <h2><span>Reach</span> Us</h2>
                 <ul>
                     <li><i class="fas fa-map-marker-alt"></i> DMV Area</li>
-                    <li class="dark-number"><i class="fas fa-phone-alt"></i> (703)-582-9734</li>
+                    <li class="dark-number">
+                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-703-582-9734">(703)-582-9734</a>
+                        <br>
+                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-571-778-9227">(571)-778-9227</a>
+                    </li>
                     <li><i class="fas fa-envelope"></i> ini1services@gmail.com</li>
                 </ul>
             </div>
             <div class="contact-form">
                 <h2>Get In Touch</h2>
     
-                <div id="contact_results"></div>
+                <div id="contact_results" aria-live="polite"></div>
     
-                <form action="/send_mail" method="post" id="contact-form">
+                <form action="/send_mail" method="post" id="contact-form"
+                    data-success-message="{% if contact_email_disabled %}Preview submission received. Email delivery is disabled.{% else %}Your message has been received.{% endif %}">
                     {% csrf_token %} 
+                    <div class="contact-honeypot" aria-hidden="true">
+                        <label for="contact-website">Website</label>
+                        <input type="text" name="website" id="contact-website" tabindex="-1" autocomplete="off">
+                    </div>
                     <p class="form-name">
-                        <input type="text" name="name" placeholder="Name" id="contact-name"></input>
+                        <input type="text" name="name" placeholder="Name" id="contact-name" maxlength="120"></input>
                     </p>
     
                     <p class="form-email">
-                        <input type="email" name="email" placeholder="Email" id="contact-email"></input>
+                        <input type="email" name="email" placeholder="Email" id="contact-email" maxlength="254"></input>
                     </p>
     
                     <p class="full">
-                        <textarea name="message" rows="10" placeholder="Message" id="contact-message"></textarea>
+                        <textarea name="message" rows="10" placeholder="Message" id="contact-message" maxlength="5000"></textarea>
                     </p>
     
                     <p class="button">
@@ -397,28 +362,15 @@
 
     <footer>
         <div class="footer-container">
-            <div>
-                <ul>
-                    
-                </ul>
-                <ul>
-
-                </ul>
-            </div>
-            <p>&copy; 2020 All rights reserved</p>
+            <p>&copy; 2020 INI Services All rights reserved</p>
+            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="/gallery">Gallery</a> | <a href="#contact">Contact</a></p>
         </div>
     </footer>
-    <script src="https://cdn.jsdelivr.net/gh/cferdinandi/smooth-scroll@15.0.0/dist/smooth-scroll.polyfills.min.js"></script>
-    <script src="https://code.jquery.com/jquery-3.4.1.min.js" integrity="sha256-CSXorXvZcTkaix6Yvo6HppcZGetbYMGWSFlBw8HfCJo=" crossorigin="anonymous"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.2.4/gsap.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/2.1.3/TweenMax.min.js"></script>
-    <script src="//cdnjs.cloudflare.com/ajax/libs/ScrollMagic/2.0.7/ScrollMagic.min.js"></script>
+{% endblock %}
+
+{% block scripts %}
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ScrollMagic/2.0.7/ScrollMagic.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/ScrollMagic/2.0.7/plugins/animation.gsap.min.js"></script>
-    <script src="//cdnjs.cloudflare.com/ajax/libs/ScrollMagic/2.0.7/plugins/debug.addIndicators.min.js"></script>
-    
-    <script src="{% static 'js/navbar.js' %}" type="text/javascript" ></script>
-    <script src="{% static 'js/carousel.js' %}" type="text/javascript" ></script>
-    <script src="{% static 'js/forms.js' %}" type="text/javascript" ></script>
-    <script src="{% static 'js/animations.js' %}" type="text/javascript" ></script>
-</body>
-</html>
+    <script src="{% static 'js/carousel.js' %}"></script>
+    <script src="{% static 'js/forms.js' %}"></script>
+{% endblock %}
