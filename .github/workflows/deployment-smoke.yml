@@ -285,7 +285,7 @@ jobs:
             -f deploy/proxy/compose.yaml config --format json |
             jq -e '
               .services.proxy as $proxy |
-              $proxy.mem_limit == 134217728 and
+              ($proxy.mem_limit | tonumber) == 134217728 and
               .networks["prod-proxy"].name == "ini_prod_proxy" and
               ((.networks["prod-proxy"].internal // false) | not) and
               .networks["staging-proxy"].name == "ini_staging_proxy" and
@@ -299,7 +299,7 @@ jobs:
             jq -e --arg state_dir "$prod_state" '
               .services.web as $web |
               $web.image == "ini-web:ci-test" and
-              $web.mem_limit == 268435456 and
+              ($web.mem_limit | tonumber) == 268435456 and
               ($web.ports // [] | length == 0) and
               ($web.networks | keys == ["prod-proxy"]) and
               ($web.networks["prod-proxy"].aliases == ["prod-web"]) and
@@ -315,7 +315,7 @@ jobs:
             jq -e --arg state_dir "$staging_state" '
               .services.web as $web |
               $web.image == "ini-web:ci-test" and
-              $web.mem_limit == 268435456 and
+              ($web.mem_limit | tonumber) == 268435456 and
               ($web.ports // [] | length == 0) and
               ($web.networks | keys == ["staging-proxy"]) and
               ($web.networks["staging-proxy"].aliases == ["staging-web"]) and

@@ -169,7 +169,8 @@ rollback_on_error() {
 trap rollback_on_error EXIT
 trap 'exit 1' HUP INT TERM
 
-tar -xf "$incoming" -C "$release"
+(umask 022 && tar -xf "$incoming" -C "$release")
+chmod -R a+rX "$release"
 printf '%s\n' "$revision" > "$release/revision"
 
 compose_in "$release" config --quiet
