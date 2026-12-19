@@ -224,3 +224,214 @@ jobs:
               -f compose.yaml -f compose.preview.yaml down --volumes --remove-orphans
             rm -f .env.preview .env
           fi
+
+  shared-proxy-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      STAGING_SMOKE_PASSWORD: staging-ci-only
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate configs, deploy via update-compose.sh, and verify routes
+        run: |
+          base="$(mktemp -d "$RUNNER_TEMP/ini-shared.XXXXXX")"
+          echo "SHARED_BASE=$base" >> "$GITHUB_ENV"
+          mkdir -p \
+            "$base/prod/state/staticfiles" "$base/prod/backups" \
+            "$base/staging/state/staticfiles" "$base/staging/backups"
+
+          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$STAGING_SMOKE_PASSWORD")"
+          umask 077
+          cat > deploy/proxy/.env <<ENV
+          PROD_CANONICAL_HOST=www.prod.localhost
+          PROD_REDIRECT_HOST=prod.localhost
+          STAGING_HOST=staging.localhost
+          STAGING_USER=staging
+          STAGING_PASSWORD_HASH='$hash'
+          PROD_STATIC_DIR=$base/prod/state/staticfiles
+          STAGING_STATIC_DIR=$base/staging/state/staticfiles
+          ENV
+          cat > "$base/staging/.env" <<ENV
+          DJANGO_ALLOWED_HOSTS=staging.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          APP_STATE_DIR=$base/staging/state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+          cat > "$base/prod/.env" <<ENV
+          DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          RESEND_API_KEY=ci-dummy-not-sent
+          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
+          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
+          APP_STATE_DIR=$base/prod/state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+          printf '%s\n' 'RESEND_API_KEY=base-only' > .env
+
+          # Verify isolation, pinned proxy IPs, default prod email enabled, and memory/log limits.
+          docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
+            -f deploy/proxy/compose.yaml config --format json |
+            jq -e '
+              .services.proxy as $p |
+              ($p.mem_limit | tonumber) == 134217728 and
+              $p.logging.options["max-size"] == "10m" and
+              ((.networks["prod-proxy"].internal // false) | not) and
+              .networks["staging-proxy"].internal == true and
+              $p.networks["prod-proxy"].ipv4_address == "172.30.251.2" and
+              $p.networks["staging-proxy"].ipv4_address == "172.30.252.2"
+            ' > /dev/null
+          APP_IMAGE_TAG=ci-check docker compose --project-name ini-prod --env-file "$base/prod/.env" \
+            -f compose.yaml -f compose.prod.yaml config --format json |
+            jq -e '
+              .services.web as $w |
+              $w.image == "ini-web:ci-check" and ($w.mem_limit | tonumber) == 268435456 and
+              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
+              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2"
+            ' > /dev/null
+          APP_IMAGE_TAG=ci-check docker compose --project-name ini-staging --env-file "$base/staging/.env" \
+            -f compose.yaml -f compose.staging.yaml config --format json |
+            jq -e '
+              .services.web as $w |
+              $w.image == "ini-web:ci-check" and ($w.mem_limit | tonumber) == 268435456 and
+              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
+              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
+              ($w.environment | has("RESEND_API_KEY") | not)
+            ' > /dev/null
+
+          proxy_cmd() {
+            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml "$@"
+          }
+          proxy_cmd run --rm --no-deps proxy caddy validate --config /etc/caddy/Caddyfile
+          proxy_cmd up -d
+
+          ca_cert="$RUNNER_TEMP/shared-proxy-ca.crt"
+          for _ in {1..15}; do
+            if proxy_cmd cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then break; fi
+            sleep 1
+          done
+          test -s "$ca_cert"
+
+          # Exercise the real deploy-compose.sh -> update-compose.sh entry point via a local mock ssh.
+          rev="$(git rev-parse HEAD)"
+          tag="${rev:0:12}"
+          echo "SMOKE_IMAGE_TAG=$tag" >> "$GITHUB_ENV"
+          mock_bin="$(mktemp -d "$RUNNER_TEMP/mock-bin.XXXXXX")"
+          cat > "$mock_bin/ssh" <<'SH'
+          #!/usr/bin/env bash
+          unset INI_SKIP_PUBLIC_TLS
+          exec bash -c "$4"
+          SH
+          chmod +x "$mock_bin/ssh"
+
+          # 1. Staging deploy builds ini-web:<tag>, verifies Caddy 401/noindex, and sets current.
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/deploy-compose.sh staging mock-host HEAD
+          test "$(cat "$base/staging/current/revision")" = "$rev"
+
+          # 2. Initial prod deploy with INI_SKIP_PUBLIC_TLS=1 (pre-DNS cutover path, no HEALTHCHECK_CACERT)
+          #    reuses ini-web:<tag> and passes prod preflight (email enabled + Resend config).
+          prod_log="$RUNNER_TEMP/prod-deploy.log"
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" INI_SKIP_PUBLIC_TLS=1 \
+            bash deploy/deploy-compose.sh prod mock-host HEAD | tee "$prod_log"
+          grep -Fq "Reusing existing image ini-web:${tag}." "$prod_log"
+          test "$(cat "$base/prod/current/revision")" = "$rev"
+
+          # 3. Routine prod redeploy verifies writer stop, predeploy SQLite backup, and Caddy HTTPS probe.
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/deploy-compose.sh prod mock-host HEAD
+          compgen -G "$base/prod/backups/db.*.${tag}.sqlite3" > /dev/null
+
+          # Suppress outbound Resend only before the /send_mail smoke POSTs so CI never hits api.resend.com.
+          printf '%s\n' 'DJANGO_DISABLE_CONTACT_EMAIL=1' >> "$base/prod/.env"
+          (cd "$base/prod/current" && APP_IMAGE_TAG="$tag" docker compose --project-name ini-prod \
+            --env-file "$base/prod/.env" -f compose.yaml -f compose.prod.yaml \
+            up -d --no-build --force-recreate web)
+
+          curl_proxy() {
+            curl --max-time 5 \
+              --resolve prod.localhost:80:127.0.0.1 --resolve prod.localhost:443:127.0.0.1 \
+              --resolve www.prod.localhost:80:127.0.0.1 --resolve www.prod.localhost:443:127.0.0.1 \
+              --resolve staging.localhost:80:127.0.0.1 --resolve staging.localhost:443:127.0.0.1 \
+              "$@"
+          }
+          for host in prod.localhost www.prod.localhost staging.localhost; do
+            test "$(curl_proxy -fsS --retry 10 --retry-all-errors -o /dev/null -w '%{http_code} %{redirect_url}' "http://$host/")" = "308 https://$host/"
+          done
+          test "$(curl_proxy -fsS --retry 10 --retry-all-errors --cacert "$ca_cert" -o /dev/null -w '%{http_code} %{redirect_url}' https://prod.localhost/gallery)" = '301 https://www.prod.localhost/gallery'
+
+          body="$RUNNER_TEMP/body" hdrs="$RUNNER_TEMP/hdrs"
+          curl_proxy -fsS --retry 15 --retry-all-errors --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/ -o "$body"
+          grep -Fq '<title>INI Services</title>' "$body"
+          if grep -iFq 'x-robots-tag:' "$hdrs"; then
+            echo 'Unexpected X-Robots-Tag header on production response' >&2
+            exit 1
+          fi
+          curl_proxy -fsS --cacert "$ca_cert" https://www.prod.localhost/gallery -o "$body"
+          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
+          curl_proxy -fsS --cacert "$ca_cert" https://www.prod.localhost/static/img/hammer-icon.svg -o "$body"
+          cmp ini_app/static/img/hammer-icon.svg "$body"
+          test "$(curl_proxy -sS --cacert "$ca_cert" -o /dev/null -w '%{http_code}' https://www.prod.localhost/create_review)" = 403
+
+          # Prod CSRF /send_mail + per-IP rate limiting (5 allowed, 6th returns 429).
+          prod_cookies="$RUNNER_TEMP/prod-cookies"
+          curl_proxy -fsS --cacert "$ca_cert" --cookie-jar "$prod_cookies" https://www.prod.localhost/ -o /dev/null
+          prod_csrf="$(awk '$6 == "csrftoken" {print $7}' "$prod_cookies")"
+          for i in 1 2 3 4 5; do
+            test "$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
+              --header 'Origin: https://www.prod.localhost' --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
+              --data "name=Lead+$i&email=lead$i%40example.test&message=Smoke+test+message+$i" \
+              -o "$body" -w '%{http_code}' https://www.prod.localhost/send_mail)" = 200
+            test ! -s "$body"
+          done
+          test "$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
+            --header 'Origin: https://www.prod.localhost' --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
+            --data 'name=Lead+6&email=lead6%40example.test&message=Rate+limit+trigger' \
+            -o /dev/null -w '%{http_code}' https://www.prod.localhost/send_mail)" = 429
+
+          # Staging auth, noindex, static, and isolated contact submission.
+          for route in / /gallery /admin/ /static/style/index.css /send_mail; do
+            test "$(curl_proxy -sS --cacert "$ca_cert" -D "$hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost$route")" = 401
+            grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          done
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/ -o "$body"
+          grep -Fq '<title>INI Services</title>' "$body"
+          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/static/style/index.css -o "$body"
+          cmp ini_app/static/style/index.css "$body"
+          staging_cookies="$RUNNER_TEMP/staging-cookies"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" --cookie-jar "$staging_cookies" https://staging.localhost/ -o /dev/null
+          staging_csrf="$(awk '$6 == "csrftoken" {print $7}' "$staging_cookies")"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" --cookie "$staging_cookies" \
+            --header 'Origin: https://staging.localhost' --data-urlencode "csrfmiddlewaretoken=$staging_csrf" \
+            --data 'name=Staging&email=staging%40example.test&message=Staging+smoke+test' \
+            https://staging.localhost/send_mail -o "$body"
+          test ! -s "$body"
+
+          test "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT COUNT(*) FROM ini_app_contactsubmission").fetchone()[0])' "$base/prod/state/db.sqlite3")" = 5
+          test "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT COUNT(*) FROM ini_app_contactsubmission").fetchone()[0])' "$base/staging/state/db.sqlite3")" = 1
+
+      - name: Clean up shared proxy resources
+        if: always()
+        run: |
+          for project in ini-prod ini-staging; do
+            cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            [ -n "$cids" ] && docker rm -f $cids || true
+          done
+          if [ -f deploy/proxy/.env ]; then
+            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
+            rm -f deploy/proxy/.env
+          fi
+          [ -n "${SMOKE_IMAGE_TAG:-}" ] && docker rmi -f "ini-web:${SMOKE_IMAGE_TAG}" || true
+          rm -f .env
+          [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true

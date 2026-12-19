@@ -8,4 +8,4 @@ COPY manage.py ./
 COPY ini_app ini_app
 COPY ini_services ini_services
 
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "--error-logfile", "-", "ini_services.wsgi:application"]
+CMD ["gunicorn", "--workers", "1", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "--error-logfile", "-", "ini_services.wsgi:application"]
