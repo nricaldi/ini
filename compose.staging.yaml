@@ -21,6 +21,12 @@ services:
         target: /state
         bind:
           create_host_path: false
+      - type: bind
+        source: ${APP_STATE_DIR:?Set APP_STATE_DIR}/staticfiles
+        target: /state/staticfiles
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       staging-proxy:
         aliases:
