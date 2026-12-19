@@ -372,7 +372,10 @@ jobs:
           body="$RUNNER_TEMP/body" hdrs="$RUNNER_TEMP/hdrs"
           curl_proxy -fsS --retry 15 --retry-all-errors --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/ -o "$body"
           grep -Fq '<title>INI Services</title>' "$body"
-          ! grep -iFq 'x-robots-tag:' "$hdrs"
+          if grep -iFq 'x-robots-tag:' "$hdrs"; then
+            echo 'Unexpected X-Robots-Tag header on production response' >&2
+            exit 1
+          fi
           curl_proxy -fsS --cacert "$ca_cert" https://www.prod.localhost/gallery -o "$body"
           grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
           curl_proxy -fsS --cacert "$ca_cert" https://www.prod.localhost/static/img/hammer-icon.svg -o "$body"

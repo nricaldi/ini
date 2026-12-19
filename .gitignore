@@ -8,7 +8,6 @@ db.sqlite3
 .env.preview
 .env.prod
 .env.staging
-deploy/proxy/.env
 .venv/
 state/
 staticfiles/

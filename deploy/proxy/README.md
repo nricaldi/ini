@@ -30,8 +30,10 @@ for legacy SQLite/media discovery and Resend domain setup.
 ```sh
 sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" \
   /srv/ini /srv/ini/proxy \
-  /srv/ini/prod /srv/ini/prod/backups /srv/ini/prod/releases /srv/ini/prod/state /srv/ini/prod/state/staticfiles \
-  /srv/ini/staging /srv/ini/staging/backups /srv/ini/staging/releases /srv/ini/staging/state /srv/ini/staging/state/staticfiles
+  /srv/ini/prod /srv/ini/prod/releases /srv/ini/prod/state /srv/ini/prod/state/staticfiles \
+  /srv/ini/staging /srv/ini/staging/releases /srv/ini/staging/state /srv/ini/staging/state/staticfiles
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
+  /srv/ini/prod/backups /srv/ini/staging/backups
 ```
 
 3. Copy `deploy/proxy/{compose.yaml,Caddyfile}` to `/srv/ini/proxy/`. Create
@@ -76,26 +78,36 @@ prune old `releases/`, `backups/`, unused `ini-web:*` images (keeping active
 3. **Rollback to the old Linode (preserving new leads)**:
    - Hold the prod deploy lock while stopping `ini-prod` `web` (independent of
      `current`), confirming zero running writers (so Caddy returns `502` during
-     DNS propagation instead of accepting writes), and taking a consistent
-     SQLite snapshot:
+     DNS propagation instead of accepting writes), and taking a private
+     timestamped SQLite snapshot and CSV lead export:
 
 ```sh
 flock /srv/ini/prod/deploy.lock bash -euo pipefail -c '
+  umask 077
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  snap="/srv/ini/prod/backups/db.rollback.${ts}.sqlite3"
+  csv="/srv/ini/prod/backups/post-cutover-leads.${ts}.csv"
   ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
   [ -z "$ids" ] || docker stop $ids
   ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
   test -z "$ids"
-  python3 -c "import sqlite3; s=sqlite3.connect(\"/srv/ini/prod/state/db.sqlite3\"); d=sqlite3.connect(\"/srv/ini/prod/backups/db.rollback.sqlite3\"); s.backup(d); d.close(); s.close()"
+  python3 - "$snap" <<'\''PY'\''
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect("/srv/ini/prod/state/db.sqlite3")) as src, closing(sqlite3.connect(sys.argv[1])) as dst:
+    src.backup(dst)
+PY
+  sqlite3 -header -csv "$snap" \
+    "SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;" \
+    > "$csv"
+  printf "Saved %s and %s\n" "$snap" "$csv"
 '
-sqlite3 -header -csv /srv/ini/prod/backups/db.rollback.sqlite3 \
-  'SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;' \
-  > /srv/ini/prod/backups/post-cutover-leads.csv
 ```
 
-   - Copy `post-cutover-leads.csv` and `db.rollback.sqlite3` to your local
-     workstation (`scp`), verify non-empty/row count locally, and reconcile any
-     leads not already delivered via Resend (legacy Django 3.0 has no
-     `ContactSubmission` table).
+   - Copy the printed `post-cutover-leads.<ts>.csv` and `db.rollback.<ts>.sqlite3`
+     files to your local workstation (`scp`), verify non-empty/row count locally,
+     and reconcile any leads not already delivered via Resend (legacy Django 3.0
+     has no `ContactSubmission` table).
    - Start Apache on the old Linode and revert `iniservices.com` + `www.iniservices.com`
      `A`+`AAAA` records.
 4. **Same-host release rollback**: if a deploy fails **before** `up -d` (no live
