@@ -2,12 +2,13 @@ services:
   proxy:
     image: caddy:2-alpine
     restart: unless-stopped
+    mem_limit: ${PROXY_MEM_LIMIT:-128m}
     ports:
       - '80:80'
       - '443:443'
     environment:
-      PROD_HOST: ${PROD_HOST:?Set PROD_HOST}
-      PROD_WWW_HOST: ${PROD_WWW_HOST:?Set PROD_WWW_HOST}
+      PROD_CANONICAL_HOST: ${PROD_CANONICAL_HOST:?Set PROD_CANONICAL_HOST}
+      PROD_REDIRECT_HOST: ${PROD_REDIRECT_HOST:?Set PROD_REDIRECT_HOST}
       STAGING_HOST: ${STAGING_HOST:?Set STAGING_HOST}
       STAGING_USER: ${STAGING_USER:?Set STAGING_USER}
       STAGING_PASSWORD_HASH: ${STAGING_PASSWORD_HASH:?Set STAGING_PASSWORD_HASH}
