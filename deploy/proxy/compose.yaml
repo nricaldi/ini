@@ -1,0 +1,57 @@
+services:
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      PROD_HOST: ${PROD_HOST:?Set PROD_HOST}
+      PROD_WWW_HOST: ${PROD_WWW_HOST:?Set PROD_WWW_HOST}
+      STAGING_HOST: ${STAGING_HOST:?Set STAGING_HOST}
+      STAGING_USER: ${STAGING_USER:?Set STAGING_USER}
+      STAGING_PASSWORD_HASH: ${STAGING_PASSWORD_HASH:?Set STAGING_PASSWORD_HASH}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: ${PROD_STATIC_DIR:?Set PROD_STATIC_DIR}
+        target: /srv/prod/static
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${STAGING_STATIC_DIR:?Set STAGING_STATIC_DIR}
+        target: /srv/staging/static
+        read_only: true
+        bind:
+          create_host_path: false
+      - tls-data:/data
+      - proxy-config:/config
+    networks:
+      outbound:
+      prod-proxy:
+        ipv4_address: ${PROD_PROXY_IP:-172.30.251.2}
+      staging-proxy:
+        ipv4_address: ${STAGING_PROXY_IP:-172.30.252.2}
+
+networks:
+  outbound:
+  prod-proxy:
+    name: ${PROD_PROXY_NETWORK:-ini_prod_proxy}
+    ipam:
+      config:
+        - subnet: ${PROD_PROXY_SUBNET:-172.30.251.0/28}
+          ip_range: ${PROD_PROXY_IP_RANGE:-172.30.251.8/29}
+          gateway: ${PROD_PROXY_GATEWAY:-172.30.251.1}
+  staging-proxy:
+    name: ${STAGING_PROXY_NETWORK:-ini_staging_proxy}
+    internal: true
+    ipam:
+      config:
+        - subnet: ${STAGING_PROXY_SUBNET:-172.30.252.0/28}
+          ip_range: ${STAGING_PROXY_IP_RANGE:-172.30.252.8/29}
+          gateway: ${STAGING_PROXY_GATEWAY:-172.30.252.1}
+
+volumes:
+  tls-data:
+  proxy-config:

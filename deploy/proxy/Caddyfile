@@ -1,0 +1,33 @@
+https://{$PROD_WWW_HOST} {
+	redir https://{$PROD_HOST}{uri} permanent
+}
+
+https://{$PROD_HOST} {
+	route {
+		handle_path /static/* {
+			root * /srv/prod/static
+			file_server
+		}
+		handle {
+			reverse_proxy prod-web:8000
+		}
+	}
+}
+
+https://{$STAGING_HOST} {
+	route {
+		header X-Robots-Tag "noindex, nofollow"
+		basic_auth {
+			{env.STAGING_USER} {env.STAGING_PASSWORD_HASH}
+		}
+		handle_path /static/* {
+			root * /srv/staging/static
+			file_server
+		}
+		handle {
+			reverse_proxy staging-web:8000 {
+				header_up -Authorization
+			}
+		}
+	}
+}

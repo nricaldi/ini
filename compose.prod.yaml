@@ -1,0 +1,29 @@
+services:
+  web:
+    ports: !reset []
+    env_file: !reset []
+    environment:
+      DJANGO_DEBUG: '0'
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      DJANGO_TRUSTED_PROXIES: ${PROD_PROXY_IP:-172.30.251.2}
+      DJANGO_DISABLE_CONTACT_EMAIL: ${DJANGO_DISABLE_CONTACT_EMAIL:-0}
+      DJANGO_EMAIL_TIMEOUT: ${DJANGO_EMAIL_TIMEOUT:-10}
+      RESEND_API_KEY: ${RESEND_API_KEY:?Set RESEND_API_KEY}
+      DJANGO_DEFAULT_FROM_EMAIL: ${DJANGO_DEFAULT_FROM_EMAIL:?Set DJANGO_DEFAULT_FROM_EMAIL}
+      DJANGO_CONTACT_RECIPIENT_EMAIL: ${DJANGO_CONTACT_RECIPIENT_EMAIL:?Set DJANGO_CONTACT_RECIPIENT_EMAIL}
+    volumes: !override
+      - type: bind
+        source: ${APP_STATE_DIR:?Set APP_STATE_DIR}
+        target: /state
+        bind:
+          create_host_path: false
+    networks:
+      prod-proxy:
+        aliases:
+          - prod-web
+
+networks:
+  prod-proxy:
+    external: true
+    name: ${PROD_PROXY_NETWORK:-ini_prod_proxy}

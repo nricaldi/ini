@@ -6,6 +6,9 @@ __pycache__/
 db.sqlite3
 .env
 .env.preview
+.env.prod
+.env.staging
+deploy/proxy/.env
 .venv/
 state/
 staticfiles/

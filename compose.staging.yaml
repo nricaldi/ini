@@ -1,0 +1,25 @@
+services:
+  web:
+    ports: !reset []
+    env_file: !reset []
+    environment:
+      DJANGO_DEBUG: '0'
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+      DJANGO_DISABLE_CONTACT_EMAIL: '1'
+      DJANGO_TRUSTED_PROXIES: ${STAGING_PROXY_IP:-172.30.252.2}
+    volumes: !override
+      - type: bind
+        source: ${APP_STATE_DIR:?Set APP_STATE_DIR}
+        target: /state
+        bind:
+          create_host_path: false
+    networks:
+      staging-proxy:
+        aliases:
+          - staging-web
+
+networks:
+  staging-proxy:
+    external: true
+    name: ${STAGING_PROXY_NETWORK:-ini_staging_proxy}

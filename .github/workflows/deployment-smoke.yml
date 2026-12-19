@@ -224,3 +224,293 @@ jobs:
               -f compose.yaml -f compose.preview.yaml down --volumes --remove-orphans
             rm -f .env.preview .env
           fi
+
+  shared-proxy-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      STAGING_SMOKE_PASSWORD: staging-ci-only
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate shared proxy and isolated app configs
+        run: |
+          prod_state="$(mktemp -d "$RUNNER_TEMP/ini-prod.XXXXXX")"
+          staging_state="$(mktemp -d "$RUNNER_TEMP/ini-staging.XXXXXX")"
+          mkdir "$prod_state/staticfiles" "$staging_state/staticfiles"
+          echo "PROD_STATE_DIR=$prod_state" >> "$GITHUB_ENV"
+          echo "STAGING_STATE_DIR=$staging_state" >> "$GITHUB_ENV"
+
+          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$STAGING_SMOKE_PASSWORD")"
+          umask 077
+          cat > deploy/proxy/.env <<ENV
+          PROD_HOST=prod.localhost
+          PROD_WWW_HOST=www.prod.localhost
+          STAGING_HOST=staging.localhost
+          STAGING_USER=staging
+          STAGING_PASSWORD_HASH='$hash'
+          PROD_STATIC_DIR=$prod_state/staticfiles
+          STAGING_STATIC_DIR=$staging_state/staticfiles
+          ENV
+
+          cat > .env.staging <<ENV
+          DJANGO_ALLOWED_HOSTS=staging.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          APP_STATE_DIR=$staging_state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+
+          cat > .env.prod <<ENV
+          DJANGO_ALLOWED_HOSTS=prod.localhost,www.prod.localhost
+          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
+          RESEND_API_KEY=ci-dummy-not-sent
+          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
+          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
+          APP_STATE_DIR=$prod_state
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          ENV
+
+          # Decoy base .env must never leak into prod or staging containers.
+          printf '%s\n' 'RESEND_API_KEY=base-only' > .env
+
+          docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+            -f deploy/proxy/compose.yaml config --format json |
+            jq -e '
+              .services.proxy as $proxy |
+              .networks["prod-proxy"].name == "ini_prod_proxy" and
+              ((.networks["prod-proxy"].internal // false) | not) and
+              .networks["staging-proxy"].name == "ini_staging_proxy" and
+              .networks["staging-proxy"].internal == true and
+              $proxy.networks["prod-proxy"].ipv4_address == "172.30.251.2" and
+              $proxy.networks["staging-proxy"].ipv4_address == "172.30.252.2"
+            ' > /dev/null
+
+          docker compose --project-name ini-prod-ci --env-file .env.prod \
+            -f compose.yaml -f compose.prod.yaml config --format json |
+            jq -e --arg state_dir "$prod_state" '
+              .services.web as $web |
+              ($web.ports // [] | length == 0) and
+              ($web.networks | keys == ["prod-proxy"]) and
+              ($web.networks["prod-proxy"].aliases == ["prod-web"]) and
+              ($web.environment.DJANGO_DEBUG == "0") and
+              ($web.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0") and
+              ($web.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2") and
+              ($web.environment.RESEND_API_KEY == "ci-dummy-not-sent") and
+              ($web.volumes | length == 1 and .[0].source == $state_dir)
+            ' > /dev/null
+
+          docker compose --project-name ini-staging-ci --env-file .env.staging \
+            -f compose.yaml -f compose.staging.yaml config --format json |
+            jq -e --arg state_dir "$staging_state" '
+              .services.web as $web |
+              ($web.ports // [] | length == 0) and
+              ($web.networks | keys == ["staging-proxy"]) and
+              ($web.networks["staging-proxy"].aliases == ["staging-web"]) and
+              ($web.environment.DJANGO_DEBUG == "0") and
+              ($web.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1") and
+              ($web.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2") and
+              ($web.environment | has("RESEND_API_KEY") | not) and
+              ($web.volumes | length == 1 and .[0].source == $state_dir)
+            ' > /dev/null
+
+          # Suppress outbound Resend calls only for the CI smoke container run.
+          printf '%s\n' 'DJANGO_DISABLE_CONTACT_EMAIL=1' >> .env.prod
+
+          docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+            -f deploy/proxy/compose.yaml run --rm --no-deps proxy \
+            caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Start shared proxy, staging, and production stacks
+        run: |
+          proxy_cmd() {
+            docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml "$@"
+          }
+          staging_cmd() {
+            docker compose --project-name ini-staging-ci --env-file .env.staging \
+              -f compose.yaml -f compose.staging.yaml "$@"
+          }
+          prod_cmd() {
+            docker compose --project-name ini-prod-ci --env-file .env.prod \
+              -f compose.yaml -f compose.prod.yaml "$@"
+          }
+
+          proxy_cmd up -d
+
+          staging_cmd build web
+          staging_cmd run --rm --no-deps web python manage.py check
+          staging_cmd run --rm --no-deps web python manage.py migrate --noinput
+          staging_cmd run --rm --no-deps web python manage.py collectstatic --clear --noinput
+          staging_cmd up -d --no-build web
+
+          prod_cmd build web
+          prod_cmd run --rm --no-deps web python manage.py check
+          prod_cmd run --rm --no-deps web python manage.py migrate --noinput
+          prod_cmd run --rm --no-deps web python manage.py collectstatic --clear --noinput
+          prod_cmd up -d --no-build web
+
+      - name: Verify TLS, routing, auth, static files, isolation, and rate limiting
+        run: |
+          proxy_cmd() {
+            docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml "$@"
+          }
+          prod_cmd() {
+            docker compose --project-name ini-prod-ci --env-file .env.prod \
+              -f compose.yaml -f compose.prod.yaml "$@"
+          }
+
+          ca_cert="$RUNNER_TEMP/shared-proxy-ca.crt"
+          for _ in {1..15}; do
+            if proxy_cmd cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then
+              break
+            fi
+            sleep 1
+          done
+          test -s "$ca_cert"
+
+          curl_proxy() {
+            curl --max-time 5 \
+              --resolve prod.localhost:80:127.0.0.1 \
+              --resolve prod.localhost:443:127.0.0.1 \
+              --resolve www.prod.localhost:80:127.0.0.1 \
+              --resolve www.prod.localhost:443:127.0.0.1 \
+              --resolve staging.localhost:80:127.0.0.1 \
+              --resolve staging.localhost:443:127.0.0.1 \
+              "$@"
+          }
+
+          for host in prod.localhost www.prod.localhost staging.localhost; do
+            redirect="$(curl_proxy -fsS --retry 15 --retry-all-errors --retry-max-time 30 \
+              -o /dev/null -w '%{http_code} %{redirect_url}' "http://$host/")"
+            test "$redirect" = "308 https://$host/"
+          done
+
+          www_redirect="$(curl_proxy -fsS --retry 15 --retry-all-errors --retry-max-time 30 \
+            --cacert "$ca_cert" -o /dev/null -w '%{http_code} %{redirect_url}' \
+            https://www.prod.localhost/gallery)"
+          test "$www_redirect" = '301 https://prod.localhost/gallery'
+
+          body="$RUNNER_TEMP/prod-response"
+          headers="$RUNNER_TEMP/response-headers"
+          curl_proxy -fsS --retry 15 --retry-all-errors --retry-max-time 30 \
+            --cacert "$ca_cert" -D "$headers" https://prod.localhost/ -o "$body"
+          grep -Fq '<title>INI Services</title>' "$body"
+          ! grep -iFq 'x-robots-tag:' "$headers"
+
+          curl_proxy -fsS --cacert "$ca_cert" https://prod.localhost/gallery -o "$body"
+          grep -Fq '<title>INI Gallery</title>' "$body"
+          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
+
+          curl_proxy -fsS --cacert "$ca_cert" https://prod.localhost/static/img/hammer-icon.svg -o "$body"
+          cmp ini_app/static/img/hammer-icon.svg "$body"
+
+          curl_proxy -fsS --cacert "$ca_cert" https://prod.localhost/static/img/gallery/01-powerwash-exterior.webp -o "$body"
+          cmp ini_app/static/img/gallery/01-powerwash-exterior.webp "$body"
+
+          review_status="$(curl_proxy -sS --cacert "$ca_cert" -o /dev/null -w '%{http_code}' https://prod.localhost/create_review)"
+          test "$review_status" = 403
+
+          # Verify production CSRF contact submission and per-IP rate limiting (5 allowed, 6th returns 429).
+          prod_cookies="$RUNNER_TEMP/prod-cookies"
+          curl_proxy -fsS --cacert "$ca_cert" --cookie-jar "$prod_cookies" https://prod.localhost/ -o /dev/null
+          prod_csrf="$(awk '$6 == "csrftoken" {print $7}' "$prod_cookies")"
+          test -n "$prod_csrf"
+          for i in 1 2 3 4 5; do
+            status="$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
+              --header 'Origin: https://prod.localhost' \
+              --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
+              --data "name=Lead+$i&email=lead$i%40example.test&message=Smoke+test+message+$i" \
+              -o "$body" -w '%{http_code}' https://prod.localhost/send_mail)"
+            test "$status" = 200
+            test ! -s "$body"
+          done
+          rate_status="$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
+            --header 'Origin: https://prod.localhost' \
+            --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
+            --data 'name=Lead+6&email=lead6%40example.test&message=Rate+limit+trigger' \
+            -o /dev/null -w '%{http_code}' https://prod.localhost/send_mail)"
+          test "$rate_status" = 429
+
+          # Verify staging requires auth, sends noindex, serves static files, and stays isolated from prod.
+          for route in / /gallery /admin/ /static/style/index.css /send_mail; do
+            status="$(curl_proxy -sS --cacert "$ca_cert" -D "$headers" \
+              -o /dev/null -w '%{http_code}' "https://staging.localhost$route")"
+            test "$status" = 401
+            grep -iFq 'x-robots-tag: noindex, nofollow' "$headers"
+          done
+
+          curl_proxy -fsS --retry 15 --retry-all-errors --retry-max-time 30 \
+            --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            -D "$headers" https://staging.localhost/ -o "$body"
+          grep -Fq '<title>INI Services</title>' "$body"
+          grep -iFq 'x-robots-tag: noindex, nofollow' "$headers"
+
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            https://staging.localhost/static/style/index.css -o "$body"
+          cmp ini_app/static/style/index.css "$body"
+
+          staging_cookies="$RUNNER_TEMP/staging-cookies"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            --cookie-jar "$staging_cookies" https://staging.localhost/ -o /dev/null
+          staging_csrf="$(awk '$6 == "csrftoken" {print $7}' "$staging_cookies")"
+          test -n "$staging_csrf"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
+            --cookie "$staging_cookies" --header 'Origin: https://staging.localhost' \
+            --data-urlencode "csrfmiddlewaretoken=$staging_csrf" \
+            --data 'name=Staging&email=staging%40example.test&message=Staging+smoke+test' \
+            https://staging.localhost/send_mail -o "$body"
+          test ! -s "$body"
+
+          prod_count="$(prod_cmd exec -T web python manage.py shell -c 'from ini_app.models import ContactSubmission; print(ContactSubmission.objects.count())')"
+          test "$prod_count" = 5
+
+      - name: Show shared proxy diagnostics
+        if: failure()
+        run: |
+          if [ -f deploy/proxy/.env ]; then
+            docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml logs --no-color --tail=100 proxy || true
+          fi
+          if [ -f .env.prod ]; then
+            docker compose --project-name ini-prod-ci --env-file .env.prod \
+              -f compose.yaml -f compose.prod.yaml logs --no-color --tail=100 web || true
+          fi
+          if [ -f .env.staging ]; then
+            docker compose --project-name ini-staging-ci --env-file .env.staging \
+              -f compose.yaml -f compose.staging.yaml logs --no-color --tail=100 web || true
+          fi
+
+      - name: Stop shared proxy and app stacks
+        if: always()
+        run: |
+          if [ -f .env.prod ]; then
+            docker compose --project-name ini-prod-ci --env-file .env.prod \
+              -f compose.yaml -f compose.prod.yaml down --volumes --remove-orphans || true
+            rm -f .env.prod
+          fi
+          if [ -f .env.staging ]; then
+            docker compose --project-name ini-staging-ci --env-file .env.staging \
+              -f compose.yaml -f compose.staging.yaml down --volumes --remove-orphans || true
+            rm -f .env.staging
+          fi
+          if [ -f deploy/proxy/.env ]; then
+            docker compose --project-name ini-proxy-ci --env-file deploy/proxy/.env \
+              -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
+            rm -f deploy/proxy/.env
+          fi
+          rm -f .env
+          if [ -n "${PROD_STATE_DIR:-}" ]; then
+            rm -rf -- "$PROD_STATE_DIR"
+          fi
+          if [ -n "${STAGING_STATE_DIR:-}" ]; then
+            rm -rf -- "$STAGING_STATE_DIR"
+          fi
