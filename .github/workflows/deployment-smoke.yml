@@ -659,7 +659,7 @@ jobs:
 
           # Verify runtime web container cannot write to or rename /state/staticfiles.
           cid_prod="$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)"
-          docker exec "$cid_prod" python - <<'PY'
+          ro_check="$(docker exec -i "$cid_prod" python - <<'PY'
           import errno, os
 
           try:
@@ -674,7 +674,11 @@ jobs:
               raise AssertionError("Expected rename of /state/staticfiles to fail")
           except OSError as exc:
               assert exc.errno in (errno.EBUSY, errno.EROFS, errno.EACCES), f"Unexpected rename errno: {exc}"
+
+          print("RO_STATICFILES_VERIFIED")
           PY
+          )"
+          test "$ro_check" = "RO_STATICFILES_VERIFIED"
 
           # 3. Staging deploy of version A (verifies both 401/noindex and authenticated 200 probes),
           #    then verify cross-environment symlink injection and missing static asset are rejected.

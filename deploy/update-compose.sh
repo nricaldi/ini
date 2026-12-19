@@ -18,6 +18,8 @@ incoming="$PWD/app.tar"
 for path in "$base/state" "$base/state/staticfiles" "$base/backups"; do test -d "$path"; done
 test -f "$env_file"
 
+exec 7>"$root_dir/.deploy.lock"
+flock -n 7 || { echo "Host deploy lock ($root_dir/.deploy.lock) is held by another operation." >&2; exit 1; }
 exec 9>"$base/deploy.lock"
 flock -n 9 || { echo "Another $env_name deploy is running." >&2; exit 1; }
 
@@ -121,6 +123,10 @@ fi
 
 compose run -T --rm --no-deps web python manage.py migrate --noinput
 static_stage=$(mktemp -d "${APP_STATE_DIR%/}/.staticfiles-stage.XXXXXX")
+if [[ $(id -u) -eq 0 ]]; then
+    chown "${APP_UID:-1000}:${APP_GID:-1000}" "$static_stage"
+fi
+chmod 0700 "$static_stage"
 compose run -T --rm --no-deps -e "DJANGO_STATIC_ROOT=/state/$(basename "$static_stage")" \
     web python manage.py collectstatic --clear --noinput --verbosity 0
 python3 - "$static_stage" "${APP_STATE_DIR%/}/staticfiles" <<'PY'

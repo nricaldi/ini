@@ -176,6 +176,7 @@ release=""
 backup_file=""
 predeploy_max_contact_id="0"
 phase="init"
+promoted=false
 probe_body=""
 probe_hdrs=""
 probe_auth=""
@@ -303,7 +304,12 @@ on_error() {
             echo "  Attempted image: $image_ref ($revision)" >&2
             echo "  BACKUP_FILE=${backup_file:-<none>}" >&2
             echo "  PREDEPLOY_MAX_CONTACT_ID=$predeploy_max_contact_id" >&2
-            if [[ -n $previous_release ]]; then
+            if [[ $promoted == true ]]; then
+                echo "  Current release (already promoted): $release" >&2
+                if [[ -n $previous_release ]]; then
+                    echo "  Previous verified release: $previous_release${previous_image_ref:+ (image $previous_image_ref)}" >&2
+                fi
+            elif [[ -n $previous_release ]]; then
                 echo "  Current (last verified) release: $previous_release" >&2
                 echo "  Current (last verified) image: ${previous_image_ref:-<unknown>}" >&2
                 echo "  Note: '$base/current' still points to the last verified release; read BACKUP_FILE and PREDEPLOY_MAX_CONTACT_ID from '$release/metadata'." >&2
@@ -617,14 +623,16 @@ esc = f"{user}:{password}".replace("\\", "\\\\").replace('"', '\\"')
 with open(path, "w", encoding="utf-8") as fh:
     fh.write(f'user = "{esc}"\n')
 PY
-            curl --fail --retry 15 --retry-all-errors --retry-max-time 30 \
+            status=$(curl --fail --retry 15 --retry-all-errors --retry-max-time 30 \
                 "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
-                "https://${health_host}/" -o "$probe_body"
+                -o "$probe_body" -w '%{http_code}' "https://${health_host}/")
+            test "$status" = 200
             grep -Fq '<title>INI Services</title>' "$probe_body"
             grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
 
-            curl --fail "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
-                "https://${health_host}/static/style/index.css" -o "$probe_body"
+            status=$(curl --fail "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
+                -o "$probe_body" -w '%{http_code}' "https://${health_host}/static/style/index.css")
+            test "$status" = 200
             test -s "$probe_body"
             grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
 
@@ -635,7 +643,12 @@ PY
 fi
 
 # 10. Atomic promotion and verified-digests audit log.
+#     Persist verified-digests and PHASE=deployed before swapping current so
+#     current never points at a release whose metadata is not finalized.
 set_phase "promoting"
+printf '%s\n' "$image_ref" >> "$base/verified-digests"
+set_phase "deployed"
+
 if [[ -n $previous_release && $previous_release != "$release" && -d $previous_release ]]; then
     tmp_prev=$(mktemp -u "$base/.previous.XXXXXX")
     ln -s -- "$previous_release" "$tmp_prev"
@@ -644,9 +657,7 @@ fi
 tmp_curr=$(mktemp -u "$base/.current.XXXXXX")
 ln -s -- "$release" "$tmp_curr"
 mv -Tf -- "$tmp_curr" "$base/current"
-
-printf '%s\n' "$image_ref" >> "$base/verified-digests"
-set_phase "deployed"
+promoted=true
 
 # 11. Safe post-success retention (warning-only on failure).
 run_retention() {
