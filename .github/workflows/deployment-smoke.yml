@@ -4,12 +4,15 @@ on:
   pull_request:
   push:
     branches: [master, staging]
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
 
 jobs:
   compose-smoke:
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -108,6 +111,7 @@ jobs:
           exit "$teardown_status"
 
   preview-smoke:
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -239,6 +243,7 @@ jobs:
           fi
 
   shared-proxy-smoke:
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -452,6 +457,7 @@ jobs:
           [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
 
   image-deploy-smoke:
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -1009,5 +1015,150 @@ jobs:
             echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
             echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
             echo "| \`reused\` | \`${reused}\` |"
+            echo "| Workflow run | ${run_url} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  alias-version:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-publish
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate bare SemVer tag and master ancestry
+        id: validate
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '${tag}' is not a valid bare SemVer version (expected X.Y.Z)." >&2
+            exit 1
+          fi
+
+          git rev-parse --verify refs/remotes/origin/master >/dev/null
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "Tagged commit ${GITHUB_SHA} (${tag}) is not reachable from origin/master." >&2
+            exit 1
+          fi
+
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          {
+            echo "image_repo=ghcr.io/nricaldi/ini"
+            echo "tag=${tag}"
+            echo "tree_sha=${tree_sha}"
+            echo "commit_sha=${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve tree manifest and alias SemVer tag
+        env:
+          IMAGE_REPO: ${{ steps.validate.outputs.image_repo }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          TREE_SHA: ${{ steps.validate.outputs.tree_sha }}
+          COMMIT_SHA: ${{ steps.validate.outputs.commit_sha }}
+        run: |
+          tree_ref="${IMAGE_REPO}:tree-${TREE_SHA}"
+          tag_ref="${IMAGE_REPO}:${TAG}"
+
+          tree_digest=""
+          max_attempts=5
+          retry_delay=15
+          for attempt in $(seq 1 "$max_attempts"); do
+            set +e
+            inspect_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tree_ref" 2>&1)"
+            inspect_rc=$?
+            set -e
+
+            if [ "$inspect_rc" -eq 0 ]; then
+              tree_digest="$(printf '%s' "$inspect_out" | tr -d '[:space:]')"
+              if [[ ! "$tree_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Unexpected digest format for ${tree_ref}: ${inspect_out}" >&2
+                exit 1
+              fi
+              echo "Resolved ${tree_ref} -> ${tree_digest}"
+              break
+            elif printf '%s\n' "$inspect_out" | grep -qiE 'not found|manifest unknown|manifest_unknown|name_unknown'; then
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                echo "Attempt ${attempt}/${max_attempts}: ${tree_ref} not found yet; retrying in ${retry_delay}s..."
+                sleep "$retry_delay"
+              else
+                echo "Manifest ${tree_ref} was not found after ${max_attempts} attempts." >&2
+                exit 1
+              fi
+            else
+              echo "Registry inspect failed for ${tree_ref} (exit ${inspect_rc}):" >&2
+              printf '%s\n' "$inspect_out" >&2
+              exit 1
+            fi
+          done
+
+          set +e
+          tag_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag_ref" 2>&1)"
+          tag_rc=$?
+          set -e
+
+          action_taken=""
+          if [ "$tag_rc" -eq 0 ]; then
+            existing_digest="$(printf '%s' "$tag_out" | tr -d '[:space:]')"
+            if [[ ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected digest format for ${tag_ref}: ${tag_out}" >&2
+              exit 1
+            fi
+            if [ "$existing_digest" = "$tree_digest" ]; then
+              echo "Tag ${tag_ref} already points to ${tree_digest}; idempotent success."
+              action_taken="already-aliased"
+            else
+              echo "Refusing to overwrite immutable version tag ${tag_ref}: existing digest ${existing_digest} != expected ${tree_digest}." >&2
+              exit 1
+            fi
+          elif printf '%s\n' "$tag_out" | grep -qiE 'not found|manifest unknown|manifest_unknown|name_unknown'; then
+            docker buildx imagetools create --prefer-index=false \
+              -t "$tag_ref" \
+              "${IMAGE_REPO}@${tree_digest}"
+
+            actual_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag_ref" | tr -d '[:space:]')"
+            if [ "$actual_digest" != "$tree_digest" ]; then
+              echo "Digest mismatch after aliasing ${tag_ref}: expected ${tree_digest}, got ${actual_digest}" >&2
+              exit 1
+            fi
+            echo "Aliased ${tag_ref} -> ${tree_digest}"
+            action_taken="aliased"
+          else
+            echo "Registry inspect failed for ${tag_ref} (exit ${tag_rc}):" >&2
+            printf '%s\n' "$tag_out" >&2
+            exit 1
+          fi
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### GHCR SemVer Tag Alias"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| \`tag\` | \`${tag_ref}\` |"
+            echo "| \`image_digest\` | \`${IMAGE_REPO}@${tree_digest}\` |"
+            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
+            echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
+            echo "| \`status\` | \`${action_taken}\` |"
             echo "| Workflow run | ${run_url} |"
           } >> "$GITHUB_STEP_SUMMARY"
