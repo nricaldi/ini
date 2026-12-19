@@ -2,21 +2,11 @@
 set -euo pipefail
 umask 077
 
-if (( $# != 1 )); then
-    echo "Usage: $0 <staging|prod>" >&2
-    exit 2
-fi
-
+(( $# == 1 )) && [[ $1 == staging || $1 == prod ]] || { echo "Usage: $0 <staging|prod>" >&2; exit 2; }
 env_name=$1
-case "$env_name" in
-    staging|prod) ;;
-    *)
-        echo "Environment must be 'staging' or 'prod' (got '$env_name')." >&2
-        exit 2
-        ;;
-esac
 
-base="${INI_BASE_DIR:-/srv/ini}/$env_name"
+root_dir="${INI_BASE_DIR:-/srv/ini}"
+base="$root_dir/$env_name"
 project="ini-$env_name"
 env_file="$base/.env"
 compose_override="compose.${env_name}.yaml"
@@ -25,10 +15,8 @@ image_tag="${revision:0:12}"
 image_ref="ini-web:${image_tag}"
 incoming="$PWD/app.tar"
 
+for path in "$base/state" "$base/state/staticfiles" "$base/backups"; do test -d "$path"; done
 test -f "$env_file"
-test -d "$base/state"
-test -d "$base/state/staticfiles"
-test -d "$base/backups"
 
 exec 9>"$base/deploy.lock"
 flock -n 9 || { echo "Another $env_name deploy is running." >&2; exit 1; }
@@ -37,7 +25,6 @@ set -a
 # shellcheck source=/dev/null
 source "$env_file"
 set +a
-
 test -n "${APP_STATE_DIR:-}"
 test -n "${DJANGO_ALLOWED_HOSTS:-}"
 db_path="${APP_STATE_DIR%/}/db.sqlite3"
@@ -46,144 +33,56 @@ health_host="${DJANGO_ALLOWED_HOSTS%%,*}"
 mkdir -p "$base/releases"
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 release=$(mktemp -d "$base/releases/${timestamp}-${image_tag}.XXXXXX")
-previous_release=""
-if [[ -L $base/current ]]; then
-    previous_release=$(readlink -f "$base/current" || true)
-fi
-backup_file=""
-started_update=false
-traffic_started=false
+previous_release=$([[ -L $base/current ]] && readlink -f "$base/current" || true)
+backup_file="" probe_body="" probe_hdrs="" stopped_writer=false
 
-image_tag_for() {
-    local dir=$1
-    if [[ -f $dir/revision ]]; then
-        local rev
-        rev=$(cat "$dir/revision")
-        printf '%s\n' "${rev:0:12}"
-    else
-        printf 'local\n'
-    fi
+compose() {
+    (cd "$release" && APP_IMAGE_TAG="$image_tag" docker compose --project-name "$project" \
+        --env-file "$env_file" -f compose.yaml -f "$compose_override" "$@")
 }
 
-compose_in() {
-    local dir=$1
-    shift
-    local tag
-    tag=$(image_tag_for "$dir")
-    (
-        cd "$dir"
-        APP_IMAGE_TAG="$tag" docker compose --project-name "$project" --env-file "$env_file" \
-            -f compose.yaml -f "$compose_override" "$@"
-    )
+running_web_ids() {
+    docker ps -q \
+        --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.service=web"
 }
 
-copy_database() {
-    python3 - "$1" "$2" <<'PY'
-import sqlite3
-import sys
-from contextlib import closing
-
-with closing(sqlite3.connect(sys.argv[1])) as source:
-    with closing(sqlite3.connect(sys.argv[2])) as destination:
-        source.backup(destination)
-PY
-}
-
-no_new_user_writes() {
-    python3 - "$1" "$2" <<'PY'
-import os
-import sqlite3
-import sys
-from contextlib import closing
-
-before_path, after_path = sys.argv[1], sys.argv[2]
-tables = ('ini_app_contactsubmission', 'ini_app_testimonial')
-
-def snapshot_rows(path):
-    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
-        return {table: [] for table in tables}
-    result = {}
-    with closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as conn:
-        for table in tables:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (table,),
-            ).fetchone()
-            if not exists:
-                result[table] = []
-            else:
-                result[table] = conn.execute(f'SELECT * FROM "{table}" ORDER BY id').fetchall()
-    return result
-
-before = snapshot_rows(before_path)
-after = snapshot_rows(after_path)
-sys.exit(0 if before == after else 1)
-PY
-}
-
-restore_previous_release() {
-    if [[ -n $previous_release && -d $previous_release ]]; then
-        local prev_tag
-        prev_tag=$(image_tag_for "$previous_release")
-        echo "Restoring previous release from $previous_release (image ini-web:${prev_tag})." >&2
-        compose_in "$previous_release" run -T --rm --no-deps web \
-            python manage.py collectstatic --clear --noinput --verbosity 0 || true
-        compose_in "$previous_release" up -d --no-build web || true
-    fi
-}
-
-rollback_on_error() {
-    local result=$?
-    if (( result == 0 )); then return; fi
+on_error() {
+    local rc=$?
+    rm -f -- "$probe_body" "$probe_hdrs"
+    if (( rc == 0 )); then return; fi
     echo "Deploy failed for $env_name ($revision)." >&2
-    if ! "$started_update"; then
+    if ! "$stopped_writer"; then
         rm -rf -- "$release"
         return
     fi
-
-    compose_in "$release" stop web || true
-
-    if "$traffic_started"; then
-        local poststart_backup=""
-        if [[ -s $db_path ]]; then
-            poststart_backup="$base/backups/db.failed-poststart.${timestamp}.${image_tag}.sqlite3"
-            copy_database "$db_path" "${poststart_backup}.new"
-            mv -- "${poststart_backup}.new" "$poststart_backup"
-            echo "Saved post-start SQLite snapshot to $poststart_backup." >&2
-        fi
-        if [[ -n $poststart_backup ]] && ! no_new_user_writes "$backup_file" "$poststart_backup"; then
-            echo "WARNING: New ContactSubmission or Testimonial rows were written after startup." >&2
-            echo "Refusing to overwrite $db_path with predeploy backup ($backup_file) so no leads are lost." >&2
-            echo "Export leads before restoring, e.g.:" >&2
-            echo "  python3 -c \"import sqlite3; print(sqlite3.connect('$poststart_backup').execute('SELECT * FROM ini_app_contactsubmission').fetchall())\"" >&2
-            return
-        fi
+    echo "Database was NOT automatically overwritten. Inspect state before rolling back." >&2
+    [[ -n $backup_file ]] && echo "  Predeploy SQLite backup: $backup_file" >&2
+    if [[ -n $previous_release && -f $previous_release/revision ]]; then
+        echo "  Previous release: $previous_release (image ini-web:$(cut -c1-12 "$previous_release/revision"))" >&2
     fi
-
-    if [[ -n $backup_file && -s $backup_file ]]; then
-        echo "Restoring SQLite database from $backup_file." >&2
-        copy_database "$backup_file" "$db_path"
-    fi
-    restore_previous_release
 }
-trap rollback_on_error EXIT
+trap on_error EXIT
 trap 'exit 1' HUP INT TERM
 
 (umask 022 && tar -xf "$incoming" -C "$release")
 chmod -R a+rX "$release"
 printf '%s\n' "$revision" > "$release/revision"
 
-compose_in "$release" config --quiet
+compose config --quiet
 if docker image inspect "$image_ref" >/dev/null 2>&1; then
     echo "Reusing existing image $image_ref."
 else
-    compose_in "$release" build web
+    # Serialize host builds across staging and prod on the 1 GB / 1 vCPU Nanode.
+    (
+        exec 8>"$root_dir/.build.lock"
+        flock 8
+        docker image inspect "$image_ref" >/dev/null 2>&1 || compose build web
+    )
 fi
 
-compose_in "$release" run -T --rm --no-deps web python - "$env_name" <<'PY'
-import os
-import sys
-
+compose run -T --rm --no-deps web python - "$env_name" <<'PY'
+import os, sys
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'ini_services.settings')
 import django
 from django.conf import settings
@@ -191,103 +90,72 @@ from django.core.management import call_command
 
 django.setup()
 call_command('check')
-
-env_name = sys.argv[1]
 assert not settings.DEBUG, 'DJANGO_DEBUG must be disabled'
-if env_name == 'staging':
-    assert settings.DISABLE_CONTACT_EMAIL, 'staging must disable contact email'
-    assert not settings.ANYMAIL.get('RESEND_API_KEY'), 'staging must not receive RESEND_API_KEY'
+if sys.argv[1] == 'staging':
+    assert settings.DISABLE_CONTACT_EMAIL and not settings.ANYMAIL.get('RESEND_API_KEY')
 else:
-    assert not settings.DISABLE_CONTACT_EMAIL, 'prod must enable contact email'
-    assert settings.ANYMAIL.get('RESEND_API_KEY'), 'prod requires RESEND_API_KEY'
-    assert settings.DEFAULT_FROM_EMAIL, 'prod requires DJANGO_DEFAULT_FROM_EMAIL'
-    assert settings.CONTACT_RECIPIENT_EMAIL, 'prod requires DJANGO_CONTACT_RECIPIENT_EMAIL'
+    assert not settings.DISABLE_CONTACT_EMAIL
+    assert settings.ANYMAIL.get('RESEND_API_KEY') and settings.DEFAULT_FROM_EMAIL and settings.CONTACT_RECIPIENT_EMAIL
 PY
 
-started_update=true
-compose_in "$release" stop web || true
+stopped_writer=true
+if [[ -n $(running_web_ids) ]]; then
+    compose stop web
+    [[ -z $(running_web_ids) ]] || { echo "Refusing to continue: $project web container is still running." >&2; exit 1; }
+fi
 
 if [[ -s $db_path ]]; then
     backup_file="$base/backups/db.${timestamp}.${image_tag}.sqlite3"
-    copy_database "$db_path" "${backup_file}.new"
+    python3 - "$db_path" "${backup_file}.new" <<'PY'
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as src, closing(sqlite3.connect(sys.argv[2])) as dst:
+    src.backup(dst)
+PY
     mv -- "${backup_file}.new" "$backup_file"
 fi
 
-compose_in "$release" run -T --rm --no-deps web python manage.py migrate --noinput
-compose_in "$release" run -T --rm --no-deps web python manage.py collectstatic --clear --noinput --verbosity 0
+compose run -T --rm --no-deps web python manage.py migrate --noinput
+compose run -T --rm --no-deps web python manage.py collectstatic --clear --noinput --verbosity 0
+compose up -d --no-build web
 
-# Pre-traffic boot check on container loopback port 18080 (unreachable from Caddy)
-# so failures here roll back cleanly before any live writes are possible.
-compose_in "$release" run -T --rm --no-deps web python - "$health_host" <<'PY'
-import subprocess
-import sys
-import time
-import urllib.request
-
-host = sys.argv[1]
-proc = subprocess.Popen([
-    'gunicorn',
-    '--workers', '1',
-    '--bind', '127.0.0.1:18080',
-    'ini_services.wsgi:application',
-])
-try:
-    deadline = time.monotonic() + 15
-    last_error = None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f'gunicorn exited early with code {proc.returncode}')
-        try:
-            req = urllib.request.Request(
-                'http://127.0.0.1:18080/',
-                headers={'Host': host, 'X-Forwarded-Proto': 'https'},
-            )
-            with urllib.request.urlopen(req, timeout=2) as resp:
-                body = resp.read().decode('utf-8', errors='replace')
-                if resp.status == 200 and '<title>INI Services</title>' in body:
-                    sys.exit(0)
-                last_error = f'status={resp.status}'
-        except Exception as exc:
-            last_error = exc
-        time.sleep(0.5)
-    raise RuntimeError(f'pre-traffic boot check failed: {last_error}')
-finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-PY
-
-traffic_started=true
-compose_in "$release" up -d --no-build web
-
-for _ in {1..20}; do
-    if compose_in "$release" exec -T web python - "$health_host" <<'PY'
-import sys
-import urllib.request
-
-req = urllib.request.Request(
-    'http://127.0.0.1:8000/',
-    headers={'Host': sys.argv[1], 'X-Forwarded-Proto': 'https'},
-)
+wait_container() {
+    for _ in {1..20}; do
+        if compose exec -T web python - "$health_host" <<'PY'
+import sys, urllib.request
+req = urllib.request.Request('http://127.0.0.1:8000/', headers={'Host': sys.argv[1], 'X-Forwarded-Proto': 'https'})
 with urllib.request.urlopen(req, timeout=2) as resp:
-    body = resp.read().decode('utf-8', errors='replace')
-    assert resp.status == 200 and '<title>INI Services</title>' in body
+    assert resp.status == 200 and '<title>INI Services</title>' in resp.read().decode('utf-8', errors='replace')
 PY
-    then
-        ln -sfn -- "$release" "$base/current"
-        printf '%s\n' "$revision" > "$base/revision"
-        if [[ -n $backup_file ]]; then
-            printf 'Deployed %s (%s, image %s). Predeploy SQLite backup: %s\n' "$env_name" "$revision" "$image_ref" "$backup_file"
-        else
-            printf 'Deployed %s (%s, image %s).\n' "$env_name" "$revision" "$image_ref"
-        fi
-        exit 0
-    fi
-    sleep 1
-done
+        then return 0; fi
+        sleep 1
+    done
+    echo "$env_name did not pass its container health check." >&2
+    return 1
+}
 
-echo "$env_name did not pass its post-start container health check." >&2
-exit 1
+if [[ ${INI_SKIP_PUBLIC_TLS:-0} == 1 ]]; then
+    wait_container
+else
+    curl_args=(--silent --show-error --max-time 5 --resolve "${health_host}:443:127.0.0.1")
+    [[ -n ${HEALTHCHECK_CACERT:-} ]] && curl_args+=(--cacert "$HEALTHCHECK_CACERT")
+    probe_body=$(mktemp)
+    probe_hdrs=$(mktemp)
+
+    if [[ $env_name == prod ]]; then
+        curl --fail --retry 15 --retry-all-errors --retry-max-time 30 "${curl_args[@]}" "https://${health_host}/" -o "$probe_body"
+        grep -Fq '<title>INI Services</title>' "$probe_body"
+        curl --fail "${curl_args[@]}" "https://${health_host}/static/style/index.css" -o /dev/null
+    else
+        wait_container
+        for path in / /static/style/index.css; do
+            status=$(curl --retry 5 --retry-connrefused "${curl_args[@]}" -D "$probe_hdrs" -o /dev/null -w '%{http_code}' "https://${health_host}${path}")
+            test "$status" = 401
+            grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
+        done
+    fi
+fi
+
+ln -sfn -- "$release" "$base/current"
+printf 'Deployed %s (%s, image %s).%s\n' "$env_name" "$revision" "$image_ref" \
+    "${backup_file:+ Predeploy SQLite backup: $backup_file}"

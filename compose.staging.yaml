@@ -2,6 +2,11 @@ services:
   web:
     image: ini-web:${APP_IMAGE_TAG:-local}
     mem_limit: ${WEB_MEM_LIMIT:-256m}
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     ports: !reset []
     env_file: !reset []
     environment:

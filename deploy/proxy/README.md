@@ -1,83 +1,31 @@
-# Shared Caddy Proxy (`ini-proxy`) with Separate Production and Staging Compose Projects
+# Shared Caddy (`ini-proxy`) + Separate `ini-prod` and `ini-staging` Stacks
 
-Run production (`ini-prod`) and staging (`ini-staging`) as separate Docker
-Compose projects behind a single shared Caddy reverse proxy (`ini-proxy`) on
-one Ubuntu 24.04 Nanode (**1 vCPU, 1 GB RAM, 25 GB SSD**).
+Runs production (`ini-prod`) and staging (`ini-staging`) as separate Compose
+projects behind shared Caddy (`ini-proxy`) on one Ubuntu 24.04 Nanode
+(**1 vCPU, 1 GB RAM, 25 GB SSD**). See the root [README.md](../../README.md)
+for legacy SQLite/media discovery and Resend domain setup.
 
-## Layout on the host
+## Host layout and network isolation
 
-```text
-/srv/ini/
-├── proxy/       # ini-proxy (Caddy, owns ports 80/443 and both proxy networks)
-│   ├── .env
-│   ├── Caddyfile
-│   └── compose.yaml
-├── prod/        # ini-prod (production web container, Resend enabled)
-│   ├── .env
-│   ├── backups/
-│   ├── current -> releases/<active>
-│   ├── releases/
-│   └── state/
-│       ├── db.sqlite3
-│       └── staticfiles/
-└── staging/     # ini-staging (staging web container, Basic Auth, email off, no egress)
-    ├── .env
-    ├── backups/
-    ├── current -> releases/<active>
-    ├── releases/
-    └── state/
-        ├── db.sqlite3
-        └── staticfiles/
-```
+- `/srv/ini/proxy/`: `compose.yaml`, `Caddyfile`, `.env` (`0600`). Owns ports
+  `80`/`443`, `ini_prod_proxy` (`172.30.251.0/28`, Caddy `172.30.251.2`,
+  egress enabled for ACME and Resend), and `ini_staging_proxy`
+  (`172.30.252.0/28`, `internal: true`, Caddy `172.30.252.2`, zero egress).
+- `/srv/ini/{prod,staging}/`: `.env` (`0600`), `backups/`, `releases/`,
+  `current -> releases/<active>` (single active-release marker), `state/`
+  (`db.sqlite3`, `staticfiles/`).
+- Production serves `https://www.iniservices.com` and permanently redirects
+  `https://iniservices.com` -> `https://www.iniservices.com{uri}` (matching
+  live). Staging enforces `basic_auth` (`header_up -Authorization`),
+  `X-Robots-Tag: noindex, nofollow`, and `DJANGO_DISABLE_CONTACT_EMAIL=1`.
 
-`ini-proxy` owns two isolated Docker networks:
+## Bootstrap on the 1 GB Nanode
 
-- `ini_prod_proxy` (`172.30.251.0/28`, Caddy pinned at `172.30.251.2`): allows
-  outbound HTTPS so production `web` can reach `api.resend.com:443`.
-- `ini_staging_proxy` (`172.30.252.0/28`, `internal: true`, Caddy pinned at
-  `172.30.252.2`): blocks all outbound internet access from staging `web`.
-
-Production serves the site on `https://www.iniservices.com` and permanently
-redirects `https://iniservices.com` -> `https://www.iniservices.com{uri}` to
-preserve live canonical behavior. Neither Django container publishes host
-ports, and each sets `DJANGO_TRUSTED_PROXIES` to Caddy's exact pinned IP on
-its own network.
-
-## Nanode (1 vCPU / 1 GB RAM) resource safeguards
-
-- **Mandatory 2 GB swapfile**: steady-state RSS is ~320–470 MB, but building a
-  new image spikes memory by ~200–350 MB. Configure a 2 GB swapfile with low
-  swappiness (`vm.swappiness=10`) during bootstrap so builds never OOM-kill live
-  containers.
-- **Immutable shared image tags (`ini-web:<12-char-sha>`)**: deploying a
-  commit to `staging` builds `ini-web:<sha>` once; promoting that exact commit
-  to `prod` reuses the local image without rebuilding (zero prod-deploy build
-  spike) and keeps the previous release's image intact for rollback.
-- **Memory limits & single Gunicorn worker**: Compose caps `proxy` at `128m`
-  and each `web` container at `256m`, with Gunicorn pinned to `--workers 1`
-  (also required for `LocMemCache` rate limiting).
-- **25 GB disk hygiene**: periodically prune unused BuildKit cache and old
-  `ini-web:*` tags (keeping the active `prod`, `staging`, and previous
-  release tags): `docker builder prune --keep-storage 500MB -f`.
-
-## One-time host bootstrap
-
-On Ubuntu 24.04 with Docker Engine and Docker Compose 2.24.4+ installed:
-
-1. Create a 2 GB swapfile and set `vm.swappiness=10`:
-
-```sh
-sudo fallocate -l 2G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-ini-swap.conf
-sudo sysctl --system
-```
-
-2. Allow only SSH (22) and HTTP/HTTPS (80, 443) on IPv4 and IPv6, and create
-   the host directories owned by the non-root deploy user:
+1. Configure a 2 GB swapfile (`vm.swappiness=10`) and firewall TCP `22`, `80`,
+   `443` (IPv4 + IPv6). Measure actual peak memory (`free -m`, `swapon --show`)
+   during the first staging build—if peak RAM/swap is tight, build off-host or
+   load images via `docker save | ssh docker load`.
+2. Create directories owned by the non-root deploy user (`APP_UID`/`APP_GID`):
 
 ```sh
 sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" \
@@ -86,60 +34,64 @@ sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" \
   /srv/ini/staging /srv/ini/staging/backups /srv/ini/staging/releases /srv/ini/staging/state /srv/ini/staging/state/staticfiles
 ```
 
-3. Copy `deploy/proxy/compose.yaml` and `deploy/proxy/Caddyfile` to
-   `/srv/ini/proxy/`. Create each `.env` file locally with `0600` permissions
-   from its example template:
-   - `/srv/ini/proxy/.env` from `deploy/proxy/.env.example` (generate
-     `STAGING_PASSWORD_HASH` via
-     `docker run --rm -it caddy:2-alpine caddy hash-password` and wrap in
-     single quotes).
-   - `/srv/ini/staging/.env` from `.env.staging.example` (generate a unique
-     `DJANGO_SECRET_KEY` with `openssl rand -hex 32`; never place Resend keys
-     here).
-   - `/srv/ini/prod/.env` from `.env.prod.example` (separate unique
-     `DJANGO_SECRET_KEY`, verified Resend sending domain address, and
-     domain-scoped sending-only `RESEND_API_KEY`).
-
-4. Start the shared proxy once:
+3. Copy `deploy/proxy/{compose.yaml,Caddyfile}` to `/srv/ini/proxy/`. Create
+   `0600` env files from `deploy/proxy/.env.example`, `.env.staging.example`,
+   and `.env.prod.example` (distinct `DJANGO_SECRET_KEY` per env; bcrypt hash
+   in single quotes for `STAGING_PASSWORD_HASH`; never put `RESEND_API_KEY` in
+   staging).
+4. Start `ini-proxy` once:
 
 ```sh
-cd /srv/ini/proxy
-docker compose --project-name ini-proxy --env-file /srv/ini/proxy/.env up -d
+cd /srv/ini/proxy && docker compose --project-name ini-proxy --env-file /srv/ini/proxy/.env up -d
 ```
 
-## Deploying staging and production
-
-From a trusted local checkout:
+## Deploying and resource retention
 
 ```sh
 bash deploy/deploy-compose.sh staging <ssh-target>
 bash deploy/deploy-compose.sh prod <ssh-target>
 ```
 
-Each deploy exports a clean release archive from Git (excluding `.git`, the
-tracked legacy `db.sqlite3`, and Python bytecode), builds or reuses
-`ini-web:<12-char-sha>`, runs `check` and environment safety assertions, stops
-`web`, writes a timestamped predeploy SQLite backup into
-`/srv/ini/<env>/backups/` using SQLite's `.backup()` API, applies migrations,
-collects static files, runs a **pre-traffic Gunicorn boot check** on loopback
-port `18080` (unreachable from Caddy), then starts `web` and verifies
-post-start health.
+`update-compose.sh` serializes host builds (`/srv/ini/.build.lock`), reuses
+`ini-web:<12-char-sha>` across `staging -> prod`, verifies the writer stopped
+before taking a `sqlite3` `.backup()`, migrates, collects static files, starts
+`web`, verifies through Caddy HTTPS (set `INI_SKIP_PUBLIC_TLS=1` only for the
+initial pre-DNS cutover deploy), and advances `current` last. For staging,
+also verify an authenticated request from your workstation.
 
-- **Pre-traffic failure**: automatically restores the predeploy SQLite backup
-  and restarts the previous release's immutable `ini-web:<prev-sha>` image.
-- **Post-start failure**: stops `web`, saves a post-start snapshot
-  (`db.failed-poststart.*.sqlite3`), and only auto-restores the predeploy
-  backup if zero new `ContactSubmission` or `Testimonial` rows were written;
-  otherwise it preserves the database and exits loudly for operator export.
+**25 GB disk retention**: Compose caps container logs (`10m` x 3). Periodically
+prune old `releases/`, `backups/`, unused `ini-web:*` images (keeping active
+`current` and previous release tags for both envs), and `docker builder prune`.
 
-## Rollback to old Linode preserving new leads
+## Cutover and lead-preserving rollback
 
-If production must roll back to the previous Linode after cutover:
-
-1. Stop `ini-prod` on the new Linode so no further writes occur:
-   `cd /srv/ini/prod/current && APP_IMAGE_TAG="$(cut -c1-12 revision)" docker compose --project-name ini-prod --env-file /srv/ini/prod/.env -f compose.yaml -f compose.prod.yaml stop web`
-2. Capture a consistent SQLite backup and export new `ContactSubmission` rows
-   before switching DNS back:
-   `cd /srv/ini/prod/current && APP_IMAGE_TAG="$(cut -c1-12 revision)" docker compose --project-name ini-prod --env-file /srv/ini/prod/.env -f compose.yaml -f compose.prod.yaml run -T --rm --no-deps web python manage.py dumpdata ini_app.ContactSubmission > leads-backup.json`
-3. Re-enable Apache on the old Linode and revert `iniservices.com` (`A`+`AAAA`)
-   and `www.iniservices.com` (`A`+`AAAA`) DNS records.
+1. **Pre-cutover baseline**: lower TTL (`iniservices.com` + `www.iniservices.com`
+   `A`+`AAAA`) to `300s` >=24h prior. Stop writes on the old Linode (stop Apache),
+   take a consistent SQLite `.backup()` and offline legacy `media/` archive,
+   transfer `db.sqlite3` to `/srv/ini/prod/state/db.sqlite3`, and record the
+   cutover baseline (`SELECT COALESCE(MAX(id), 0) FROM ini_app_testimonial;`,
+   `ContactSubmission` baseline = `0`).
+2. **Cutover**: deploy `ini-prod` (`INI_SKIP_PUBLIC_TLS=1` on first pre-DNS
+   deploy), flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
+   (IPv4 + IPv6), canonical redirect, static files, and an authorized Resend test.
+3. **Rollback to the old Linode (preserving new leads)**:
+   - Stop `ini-prod` `web` and confirm zero running containers so Caddy returns
+     `502` during DNS propagation instead of accepting writes to a retiring DB:
+     `cd /srv/ini/prod/current && APP_IMAGE_TAG=$(cut -c1-12 revision) docker compose --project-name ini-prod --env-file /srv/ini/prod/.env -f compose.yaml -f compose.prod.yaml stop web`
+     `test -z "$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)"`
+   - Take a consistent SQLite snapshot and export post-cutover leads (`id > 0`)
+     to CSV and JSON:
+     `python3 -c "import sqlite3; s=sqlite3.connect('/srv/ini/prod/state/db.sqlite3'); d=sqlite3.connect('/srv/ini/prod/backups/db.rollback.sqlite3'); s.backup(d); d.close(); s.close()"`
+     `sqlite3 -header -csv /srv/ini/prod/backups/db.rollback.sqlite3 'SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;' > /srv/ini/prod/backups/post-cutover-leads.csv`
+   - Copy `post-cutover-leads.csv` and `db.rollback.sqlite3` to your local
+     workstation (`scp`), verify non-empty/row count locally, and reconcile any
+     leads not already delivered via Resend (legacy Django 3.0 has no
+     `ContactSubmission` table).
+   - Start Apache on the old Linode and revert `iniservices.com` + `www.iniservices.com`
+     `A`+`AAAA` records.
+4. **Same-host release rollback**: if a deploy fails **before** `up -d` (no live
+   writes), restore the printed predeploy backup via `sqlite3 .backup()`, run
+   `collectstatic` and `up -d --no-build` from `$previous_release` with
+   `APP_IMAGE_TAG=$(cut -c1-12 "$previous_release/revision")`. If traffic already
+   hit the new release, stop `web`, snapshot live `db.sqlite3`, and export new
+   `ContactSubmission` rows before restoring.

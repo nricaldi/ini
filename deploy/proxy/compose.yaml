@@ -3,6 +3,11 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     mem_limit: ${PROXY_MEM_LIMIT:-128m}
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     ports:
       - '80:80'
       - '443:443'
@@ -29,14 +34,12 @@ services:
       - tls-data:/data
       - proxy-config:/config
     networks:
-      outbound:
       prod-proxy:
         ipv4_address: ${PROD_PROXY_IP:-172.30.251.2}
       staging-proxy:
         ipv4_address: ${STAGING_PROXY_IP:-172.30.252.2}
 
 networks:
-  outbound:
   prod-proxy:
     name: ${PROD_PROXY_NETWORK:-ini_prod_proxy}
     ipam:
