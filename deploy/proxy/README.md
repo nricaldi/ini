@@ -12,7 +12,7 @@ for legacy SQLite/media discovery and Resend domain setup.
   egress enabled for ACME and Resend), and `ini_staging_proxy`
   (`172.30.252.0/28`, `internal: true`, Caddy `172.30.252.2`, zero egress).
 - `/srv/ini/{prod,staging}/`: `.env` (`0600`), `backups/`, `releases/`,
-  `current -> releases/<active>` (single active-release marker), `state/`
+  `current -> releases/<last-verified>` (last verified release symlink), `state/`
   (`db.sqlite3`, `staticfiles/`).
 - Production serves `https://www.iniservices.com` and permanently redirects
   `https://iniservices.com` -> `https://www.iniservices.com{uri}` (matching
@@ -71,18 +71,27 @@ prune old `releases/`, `backups/`, unused `ini-web:*` images (keeping active
    transfer `db.sqlite3` to `/srv/ini/prod/state/db.sqlite3`, and record the
    cutover baseline (`SELECT COALESCE(MAX(id), 0) FROM ini_app_testimonial;`,
    `ContactSubmission` baseline = `0`).
-2. **Cutover**: deploy `ini-prod` (`INI_SKIP_PUBLIC_TLS=1` on first pre-DNS
-   deploy), flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
+2. **Cutover**: deploy `ini-prod` (`INI_SKIP_PUBLIC_TLS=1 bash deploy/deploy-compose.sh prod <ssh-target>` on first pre-DNS deploy), flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
    (IPv4 + IPv6), canonical redirect, static files, and an authorized Resend test.
 3. **Rollback to the old Linode (preserving new leads)**:
-   - Stop `ini-prod` `web` and confirm zero running containers so Caddy returns
-     `502` during DNS propagation instead of accepting writes to a retiring DB:
-     `cd /srv/ini/prod/current && APP_IMAGE_TAG=$(cut -c1-12 revision) docker compose --project-name ini-prod --env-file /srv/ini/prod/.env -f compose.yaml -f compose.prod.yaml stop web`
-     `test -z "$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)"`
-   - Take a consistent SQLite snapshot and export post-cutover leads (`id > 0`)
-     to CSV and JSON:
-     `python3 -c "import sqlite3; s=sqlite3.connect('/srv/ini/prod/state/db.sqlite3'); d=sqlite3.connect('/srv/ini/prod/backups/db.rollback.sqlite3'); s.backup(d); d.close(); s.close()"`
-     `sqlite3 -header -csv /srv/ini/prod/backups/db.rollback.sqlite3 'SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;' > /srv/ini/prod/backups/post-cutover-leads.csv`
+   - Hold the prod deploy lock while stopping `ini-prod` `web` (independent of
+     `current`), confirming zero running writers (so Caddy returns `502` during
+     DNS propagation instead of accepting writes), and taking a consistent
+     SQLite snapshot:
+
+```sh
+flock /srv/ini/prod/deploy.lock bash -euo pipefail -c '
+  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
+  [ -z "$ids" ] || docker stop $ids
+  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
+  test -z "$ids"
+  python3 -c "import sqlite3; s=sqlite3.connect(\"/srv/ini/prod/state/db.sqlite3\"); d=sqlite3.connect(\"/srv/ini/prod/backups/db.rollback.sqlite3\"); s.backup(d); d.close(); s.close()"
+'
+sqlite3 -header -csv /srv/ini/prod/backups/db.rollback.sqlite3 \
+  'SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;' \
+  > /srv/ini/prod/backups/post-cutover-leads.csv
+```
+
    - Copy `post-cutover-leads.csv` and `db.rollback.sqlite3` to your local
      workstation (`scp`), verify non-empty/row count locally, and reconcile any
      leads not already delivered via Resend (legacy Django 3.0 has no

@@ -57,9 +57,10 @@ on_error() {
         return
     fi
     echo "Database was NOT automatically overwritten. Inspect state before rolling back." >&2
+    echo "  Attempted release: $release (image $image_ref)" >&2
     [[ -n $backup_file ]] && echo "  Predeploy SQLite backup: $backup_file" >&2
     if [[ -n $previous_release && -f $previous_release/revision ]]; then
-        echo "  Previous release: $previous_release (image ini-web:$(cut -c1-12 "$previous_release/revision"))" >&2
+        echo "  Last verified release: $previous_release (image ini-web:$(cut -c1-12 "$previous_release/revision"))" >&2
     fi
 }
 trap on_error EXIT
@@ -99,9 +100,11 @@ else:
 PY
 
 stopped_writer=true
-if [[ -n $(running_web_ids) ]]; then
+running_ids=$(running_web_ids)
+if [[ -n $running_ids ]]; then
     compose stop web
-    [[ -z $(running_web_ids) ]] || { echo "Refusing to continue: $project web container is still running." >&2; exit 1; }
+    running_ids=$(running_web_ids)
+    [[ -z $running_ids ]] || { echo "Refusing to continue: $project web container is still running." >&2; exit 1; }
 fi
 
 if [[ -s $db_path ]]; then

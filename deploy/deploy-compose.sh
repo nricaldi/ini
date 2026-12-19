@@ -31,6 +31,14 @@ esac
 
 revision=$(git rev-parse --verify "${ref}^{commit}")
 compose_override="compose.${env_name}.yaml"
+skip_tls="${INI_SKIP_PUBLIC_TLS:-0}"
+case "$skip_tls" in
+    0|1) ;;
+    *)
+        echo "INI_SKIP_PUBLIC_TLS must be '0' or '1' (got '$skip_tls')." >&2
+        exit 2
+        ;;
+esac
 
 upload=$(mktemp -d)
 trap 'rm -rf -- "$upload"' EXIT
@@ -41,13 +49,14 @@ git archive --format=tar --output="$upload/app.tar" "$revision" -- \
     ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/*.pyc'
 printf '%s\n' "$revision" > "$upload/revision"
 printf '%s\n' "$env_name" > "$upload/environment"
+printf '%s\n' "$skip_tls" > "$upload/skip_public_tls"
 cp deploy/update-compose.sh "$upload/update-compose.sh"
 
-tar -cf - -C "$upload" app.tar revision environment update-compose.sh |
+tar -cf - -C "$upload" app.tar revision environment skip_public_tls update-compose.sh |
     ssh -T -- "$target" 'set -eu
         umask 077
         upload=$(mktemp -d)
         trap '\''rm -rf -- "$upload"'\'' EXIT
         cd "$upload"
         tar -xf -
-        bash update-compose.sh "$(cat environment)"'
+        INI_SKIP_PUBLIC_TLS="$(cat skip_public_tls)" bash update-compose.sh "$(cat environment)"'

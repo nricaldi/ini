@@ -321,25 +321,41 @@ jobs:
           done
           test -s "$ca_cert"
 
-          # Deploy staging through the real update-compose.sh (builds ini-web:<sha>, checks Caddy 401/noindex).
-          rev=1111111111111111111111111111111111111111
-          pkg="$(mktemp -d "$RUNNER_TEMP/staging-pkg.XXXXXX")"
-          tar -cf "$pkg/app.tar" .dockerignore Dockerfile compose.yaml compose.staging.yaml \
-            manage.py requirements.txt requirements-deploy.txt ini_app ini_services
-          printf '%s\n' "$rev" > "$pkg/revision"
-          (cd "$pkg" && INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
-            bash "$GITHUB_WORKSPACE/deploy/update-compose.sh" staging)
+          # Exercise the real deploy-compose.sh -> update-compose.sh entry point via a local mock ssh.
+          rev="$(git rev-parse HEAD)"
+          tag="${rev:0:12}"
+          echo "SMOKE_IMAGE_TAG=$tag" >> "$GITHUB_ENV"
+          mock_bin="$(mktemp -d "$RUNNER_TEMP/mock-bin.XXXXXX")"
+          cat > "$mock_bin/ssh" <<'SH'
+          #!/usr/bin/env bash
+          unset INI_SKIP_PUBLIC_TLS
+          exec bash -c "$4"
+          SH
+          chmod +x "$mock_bin/ssh"
+
+          # 1. Staging deploy builds ini-web:<tag>, verifies Caddy 401/noindex, and sets current.
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/deploy-compose.sh staging mock-host HEAD
           test "$(cat "$base/staging/current/revision")" = "$rev"
 
-          # Start prod reusing the exact same ini-web:<sha> image (suppressing Resend only for CI smoke).
+          # 2. Initial prod deploy with INI_SKIP_PUBLIC_TLS=1 (pre-DNS cutover path, no HEALTHCHECK_CACERT)
+          #    reuses ini-web:<tag> and passes prod preflight (email enabled + Resend config).
+          prod_log="$RUNNER_TEMP/prod-deploy.log"
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" INI_SKIP_PUBLIC_TLS=1 \
+            bash deploy/deploy-compose.sh prod mock-host HEAD | tee "$prod_log"
+          grep -Fq "Reusing existing image ini-web:${tag}." "$prod_log"
+          test "$(cat "$base/prod/current/revision")" = "$rev"
+
+          # 3. Routine prod redeploy verifies writer stop, predeploy SQLite backup, and Caddy HTTPS probe.
+          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/deploy-compose.sh prod mock-host HEAD
+          compgen -G "$base/prod/backups/db.*.${tag}.sqlite3" > /dev/null
+
+          # Suppress outbound Resend only before the /send_mail smoke POSTs so CI never hits api.resend.com.
           printf '%s\n' 'DJANGO_DISABLE_CONTACT_EMAIL=1' >> "$base/prod/.env"
-          prod_cmd() {
-            APP_IMAGE_TAG=111111111111 docker compose --project-name ini-prod --env-file "$base/prod/.env" \
-              -f compose.yaml -f compose.prod.yaml "$@"
-          }
-          prod_cmd run -T --rm --no-deps web python manage.py migrate --noinput
-          prod_cmd run -T --rm --no-deps web python manage.py collectstatic --clear --noinput --verbosity 0
-          prod_cmd up -d --no-build web
+          (cd "$base/prod/current" && APP_IMAGE_TAG="$tag" docker compose --project-name ini-prod \
+            --env-file "$base/prod/.env" -f compose.yaml -f compose.prod.yaml \
+            up -d --no-build --force-recreate web)
 
           curl_proxy() {
             curl --max-time 5 \
@@ -413,6 +429,6 @@ jobs:
               -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
             rm -f deploy/proxy/.env
           fi
-          docker rmi -f ini-web:111111111111 || true
+          [ -n "${SMOKE_IMAGE_TAG:-}" ] && docker rmi -f "ini-web:${SMOKE_IMAGE_TAG}" || true
           rm -f .env
           [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
