@@ -497,9 +497,10 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      `image-deploy-smoke`) to pass.
 3. **Bare SemVer tag ruleset**:
    - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
-     the workflow's `on.push.tags` regex `[0-9]+.[0-9]+.[0-9]+`). Target
-     **All tags** (recommended so no tag can be rewritten) or use the `fnmatch`
-     pattern `refs/tags/*.*.*` to cover bare SemVer release tags (e.g. `2.0.1`).
+     the workflow's `on.push.tags` GitHub Actions tag filter pattern
+     `[0-9]+.[0-9]+.[0-9]+`). Target **All tags** (recommended so no tag can be
+     rewritten) or use the `fnmatch` pattern `refs/tags/*.*.*` to cover bare
+     SemVer release tags (e.g. `2.0.1`).
    - Block tag updates and deletions so published GHCR release aliases remain
      immutable.
 
