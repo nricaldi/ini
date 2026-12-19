@@ -224,7 +224,7 @@ check_disk_space() {
     if [[ -d $static_dir ]]; then
         static_bytes=$(du -sb "$static_dir" | awk '{print $1}')
     fi
-    avail_bytes=$(df -PB1 --output=avail "$base" | tail -n 1 | tr -d '[:space:]')
+    avail_bytes=$(df -B1 --output=avail "$base" | tail -n 1 | tr -d '[:space:]')
     required_bytes=$((2 * db_bytes + static_bytes + disk_reserve_bytes))
     if (( avail_bytes < required_bytes )); then
         echo "Insufficient disk space (${stage_label}) on $base: available=${avail_bytes}B, required=${required_bytes}B (2*db=${db_bytes}B + static=${static_bytes}B + reserve=${disk_reserve_bytes}B)." >&2
