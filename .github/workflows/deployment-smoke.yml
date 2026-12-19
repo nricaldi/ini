@@ -264,6 +264,8 @@ jobs:
           APP_STATE_DIR=$base/staging/state
           APP_UID=$(id -u)
           APP_GID=$(id -g)
+          STAGING_HEALTHCHECK_USER=staging
+          STAGING_HEALTHCHECK_PASSWORD='$STAGING_SMOKE_PASSWORD'
           ENV
           cat > "$base/prod/.env" <<ENV
           DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
@@ -475,6 +477,8 @@ jobs:
           APP_STATE_DIR=$base/staging/state
           APP_UID=$(id -u)
           APP_GID=$(id -g)
+          STAGING_HEALTHCHECK_USER=staging
+          STAGING_HEALTHCHECK_PASSWORD='$STAGING_SMOKE_PASSWORD'
           ENV
           cat > "$base/prod/.env" <<ENV
           DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
@@ -491,47 +495,59 @@ jobs:
           sample_sha="$(printf 'b%.0s' {1..40})"
           sample_img="ghcr.io/nricaldi/ini@${sample_digest}"
 
-          # Verify APP_IMAGE digest pinning and backward-compatible APP_IMAGE_TAG fallback.
+          # Verify APP_IMAGE digest pinning, read-only /state/staticfiles mount, and backward-compatible APP_IMAGE_TAG fallback.
           APP_IMAGE="$sample_img" docker compose --project-name ini-prod --env-file "$base/prod/.env" \
             -f compose.yaml -f compose.prod.yaml config --format json |
-            jq -e --arg img "$sample_img" '
+            jq -e --arg img "$sample_img" --arg static_dir "$base/prod/state/staticfiles" '
               .services.web as $w |
               $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
               $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
               ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
-              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2"
+              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2" and
+              ($w.volumes | any(.source == $static_dir and .target == "/state/staticfiles" and .read_only == true))
             ' > /dev/null
           APP_IMAGE="$sample_img" docker compose --project-name ini-staging --env-file "$base/staging/.env" \
             -f compose.yaml -f compose.staging.yaml config --format json |
-            jq -e --arg img "$sample_img" '
+            jq -e --arg img "$sample_img" --arg static_dir "$base/staging/state/staticfiles" '
               .services.web as $w |
               $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
               ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
               $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
-              ($w.environment | has("RESEND_API_KEY") | not)
+              ($w.environment | has("RESEND_API_KEY") | not) and
+              ($w.environment | has("STAGING_HEALTHCHECK_USER") | not) and
+              ($w.environment | has("STAGING_HEALTHCHECK_PASSWORD") | not) and
+              ($w.volumes | any(.source == $static_dir and .target == "/state/staticfiles" and .read_only == true))
             ' > /dev/null
           APP_IMAGE_TAG=legacy-tag docker compose --project-name ini-prod --env-file "$base/prod/.env" \
             -f compose.yaml -f compose.prod.yaml config --format json |
             jq -e '.services.web.image == "ini-web:legacy-tag"' > /dev/null
 
-          # Forced-command grammar validation: reject metacharacters, newlines, non-digest refs, wrong repo, extra args.
+          # Forced-command grammar validation: assert exact exit 2 and expected error substring.
           expect_reject() {
-            local desc=$1
-            shift
-            if INI_BASE_DIR="$base" INI_COMPOSE_DIR="$PWD" bash deploy/ini-deploy.sh "$@" 2>/dev/null; then
-              echo "Expected rejection for: $desc" >&2
+            local desc=$1 expected_err=$2 rc=0
+            shift 2
+            INI_BASE_DIR="$base" INI_COMPOSE_DIR="$PWD" bash deploy/ini-deploy.sh "$@" 2>"$RUNNER_TEMP/reject.err" || rc=$?
+            if [[ $rc -ne 2 ]]; then
+              echo "Expected exit status 2 for '$desc', got $rc" >&2
+              cat "$RUNNER_TEMP/reject.err" >&2
+              exit 1
+            fi
+            if ! grep -Fq "$expected_err" "$RUNNER_TEMP/reject.err"; then
+              echo "Expected stderr '$expected_err' for '$desc', got:" >&2
+              cat "$RUNNER_TEMP/reject.err" >&2
               exit 1
             fi
           }
-          expect_reject "shell semicolon" staging -- "${sample_img} ${sample_sha};id"
-          expect_reject "subshell metacharacter" staging -- "${sample_img} ${sample_sha} \$(id)"
-          expect_reject "embedded newline" staging -- "$(printf '%s %s\nwhoami' "$sample_img" "$sample_sha")"
-          expect_reject "non-digest tag ref" staging -- "ghcr.io/nricaldi/ini:latest ${sample_sha}"
-          expect_reject "wrong repo" staging -- "ghcr.io/other/ini@${sample_digest} ${sample_sha}"
-          expect_reject "extra argument" staging -- "${sample_img} ${sample_sha} v1.0.0 extra"
-          expect_reject "uppercase digest" staging -- "ghcr.io/nricaldi/ini@sha256:$(printf 'A%.0s' {1..64}) ${sample_sha}"
-          expect_reject "invalid environment" dev -- "${sample_img} ${sample_sha}"
-          expect_reject "missing separator" staging "${sample_img} ${sample_sha}" ""
+          expect_reject "shell semicolon" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha};id"
+          expect_reject "subshell metacharacter" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha} \$(id)"
+          expect_reject "embedded newline" "embedded newline rejected" staging -- "${sample_img} ${sample_sha}"$'\n'"whoami"
+          expect_reject "trailing newline" "embedded newline rejected" staging -- "${sample_img} ${sample_sha}"$'\n'
+          expect_reject "non-digest tag ref" "Invalid deploy command: expected" staging -- "ghcr.io/nricaldi/ini:latest ${sample_sha}"
+          expect_reject "wrong repo" "Invalid deploy command: expected" staging -- "ghcr.io/other/ini@${sample_digest} ${sample_sha}"
+          expect_reject "extra argument" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha} v1.0.0 extra"
+          expect_reject "uppercase digest" "Invalid deploy command: expected" staging -- "ghcr.io/nricaldi/ini@sha256:$(printf 'A%.0s' {1..64}) ${sample_sha}"
+          expect_reject "invalid environment" "Usage:" dev -- "${sample_img} ${sample_sha}"
+          expect_reject "missing separator" "Usage:" staging "${sample_img} ${sample_sha}" ""
 
       - name: Test ini-deploy.sh lock, symlink rejection, lead-preserving rollback, and retention
         run: |
@@ -593,11 +609,18 @@ jobs:
           LABEL org.ini.ci.version="BAD"
           DOCKER
           )"
+          digest_missing_static="$(build_and_push vmissingstatic <<'DOCKER'
+          FROM ini-ci-base:latest
+          RUN python3 -c 'import pathlib; p = pathlib.Path("/app/manage.py"); p.write_text(p.read_text() + "\nif \"collectstatic\" in sys.argv:\n    os.remove(os.path.join(os.environ[\"DJANGO_STATIC_ROOT\"], \"style\", \"index.css\"))\n")'
+          LABEL org.ini.ci.version="MISSING_STATIC"
+          DOCKER
+          )"
 
           sha_a="1111111111111111111111111111111111111111"
           sha_b="2222222222222222222222222222222222222222"
           sha_c="3333333333333333333333333333333333333333"
           sha_bad="4444444444444444444444444444444444444444"
+          sha_missing_static="5555555555555555555555555555555555555555"
 
           run_deploy() {
             INI_BASE_DIR="$base" \
@@ -624,15 +647,37 @@ jobs:
           wait "$lock_pid"
 
           # 2. Prod bootstrap deploy (INI_SKIP_PUBLIC_TLS=1) + routine HTTPS deploy.
+          prod_static_inode="$(stat -c '%i' "$base/prod/state/staticfiles")"
           INI_SKIP_PUBLIC_TLS=1 run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} v2.0.1-a"
           run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} v2.0.1-b"
+          test "$(stat -c '%i' "$base/prod/state/staticfiles")" = "$prod_static_inode"
           compgen -G "$base/prod/backups/db.*.${sha_b:0:12}.sqlite3" > /dev/null
           grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=0" "$base/prod/current/metadata"
           grep -Fxq "PHASE=deployed" "$base/prod/current/metadata"
           grep -Fxq "ghcr.io/nricaldi/ini@${digest_a}" "$base/prod/verified-digests"
           grep -Fxq "ghcr.io/nricaldi/ini@${digest_b}" "$base/prod/verified-digests"
 
-          # 3. Staging deploy of version A, then verify cross-environment symlink injection is rejected.
+          # Verify runtime web container cannot write to or rename /state/staticfiles.
+          cid_prod="$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)"
+          docker exec "$cid_prod" python - <<'PY'
+          import errno, os
+
+          try:
+              with open("/state/staticfiles/tamper.txt", "w") as fh:
+                  fh.write("pwned")
+              raise AssertionError("Expected write to /state/staticfiles to fail")
+          except OSError as exc:
+              assert exc.errno in (errno.EROFS, errno.EACCES), f"Unexpected write errno: {exc}"
+
+          try:
+              os.rename("/state/staticfiles", "/state/staticfiles.moved")
+              raise AssertionError("Expected rename of /state/staticfiles to fail")
+          except OSError as exc:
+              assert exc.errno in (errno.EBUSY, errno.EROFS, errno.EACCES), f"Unexpected rename errno: {exc}"
+          PY
+
+          # 3. Staging deploy of version A (verifies both 401/noindex and authenticated 200 probes),
+          #    then verify cross-environment symlink injection and missing static asset are rejected.
           run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} staging-a"
           staging_static_inode="$(stat -c '%i' "$base/staging/state/staticfiles")"
           staging_current_before="$(readlink -f "$base/staging/current")"
@@ -649,6 +694,17 @@ jobs:
           failed_rel="$(grep -l '^PHASE=failed_collecting_static$' "$base/staging/releases/"*/metadata | head -n 1)"
           test -n "$failed_rel"
           failed_rel_dir="$(dirname "$failed_rel")"
+
+          # Missing static asset must fail authenticated staging HTTPS verification and preserve current.
+          if run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_missing_static} ${sha_missing_static} missing-static" 2>"$RUNNER_TEMP/missing-static.err"; then
+            echo "Expected missing /static/style/index.css to fail authenticated staging health check" >&2
+            exit 1
+          fi
+          grep -Fq "during phase 'verifying'" "$RUNNER_TEMP/missing-static.err"
+          grep -Fq "Failed release dir:" "$RUNNER_TEMP/missing-static.err"
+          grep -Fq "Current (last verified) release: $staging_current_before" "$RUNNER_TEMP/missing-static.err"
+          test "$(readlink -f "$base/staging/current")" = "$staging_current_before"
+          test "$(stat -c '%i' "$base/staging/state/staticfiles")" = "$staging_static_inode"
 
           # 4. Lead-preserving rollback test:
           #    version A -> version B -> submit real contact lead through Caddy -> rollback to version A.
