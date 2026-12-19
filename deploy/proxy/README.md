@@ -496,15 +496,31 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      (`compose-smoke`, `preview-smoke`, `shared-proxy-smoke`,
      `image-deploy-smoke`) to pass.
 3. **Bare SemVer tag ruleset**:
-   - Target tag pattern matching `[0-9]+.[0-9]+.[0-9]+` (e.g., `2.0.1`).
+   - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
+     the workflow's `on.push.tags` regex `[0-9]+.[0-9]+.[0-9]+`). Target
+     **All tags** (recommended so no tag can be rewritten) or use the `fnmatch`
+     pattern `refs/tags/*.*.*` to cover bare SemVer release tags (e.g. `2.0.1`).
    - Block tag updates and deletions so published GHCR release aliases remain
      immutable.
 
 ### 4. Make `ghcr.io/nricaldi/ini` public on first publish
 
 On the first push to `staging` or `master`, `publish-image` creates the
-`ghcr.io/nricaldi/ini` package (private by default in GitHub Packages). Before
-the first host pull:
+`ghcr.io/nricaldi/ini` package (private by default in GitHub Packages). Because
+`deploy-staging` starts automatically right after `publish-image`, an
+unauthenticated pull on the Nanode will fail with `unauthorized` until the
+package is made public. Choose either bootstrap order:
+
+- **Publish first (recommended)**: push to `staging` before adding the
+  `staging` Environment secrets (or with `staging` temporarily requiring a
+  reviewer), let `publish-image` create `ghcr.io/nricaldi/ini`, switch package
+  visibility to **Public**, and then finish enabling automatic `staging`
+  deploys.
+- **Rerun after visibility change**: if `deploy-staging` already ran and failed
+  pulling the private package, switch visibility to **Public** and rerun the
+  failed `deploy-staging` job (or dispatch it manually via `workflow_dispatch`).
+
+To change visibility:
 
 1. Open the `ini` package under **GitHub -> Packages -> Package settings**.
 2. Change package visibility to **Public** (the image contains only public

@@ -1473,27 +1473,9 @@ jobs:
         shell: bash
 
     steps:
-      - name: Verify staging branch head is not superseded
-        if: needs.resolve-deployment.outputs.source_event == 'push'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
-          remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-            ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/staging \
-            | awk '$2 == "refs/heads/staging" {print $1}')"
-          if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Failed to resolve current head of refs/heads/staging (got '${remote_head}')." >&2
-            exit 1
-          fi
-          if [ "$remote_head" != "$GITHUB_SHA" ]; then
-            echo "Aborting stale staging deploy: refs/heads/staging is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
-            exit 1
-          fi
-          echo "Verified refs/heads/staging is still at ${GITHUB_SHA}."
-
       - name: Deploy to staging via SSH
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -1554,6 +1536,22 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           chmod 600 "$ssh_dir/known_hosts"
 
+          if [ "$SOURCE_EVENT" = "push" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/staging \
+              | awk '$2 == "refs/heads/staging" {print $1}')"
+            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve current head of refs/heads/staging (got '${remote_head}')." >&2
+              exit 1
+            fi
+            if [ "$remote_head" != "$GITHUB_SHA" ]; then
+              echo "Aborting stale staging deploy: refs/heads/staging is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "Verified refs/heads/staging is still at ${GITHUB_SHA}."
+          fi
+
           ssh -T \
             -i "$ssh_dir/id_deploy" \
             -p "$port" \
@@ -1604,27 +1602,9 @@ jobs:
         shell: bash
 
     steps:
-      - name: Verify master branch head is not superseded
-        if: needs.resolve-deployment.outputs.source_event == 'push'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
-          remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-            ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
-            | awk '$2 == "refs/heads/master" {print $1}')"
-          if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
-            exit 1
-          fi
-          if [ "$remote_head" != "$GITHUB_SHA" ]; then
-            echo "Aborting stale production deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
-            exit 1
-          fi
-          echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
-
       - name: Deploy to production via SSH
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -1684,6 +1664,22 @@ jobs:
           chmod 600 "$ssh_dir/id_deploy"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           chmod 600 "$ssh_dir/known_hosts"
+
+          if [ "$SOURCE_EVENT" = "push" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
+              | awk '$2 == "refs/heads/master" {print $1}')"
+            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
+              exit 1
+            fi
+            if [ "$remote_head" != "$GITHUB_SHA" ]; then
+              echo "Aborting stale production deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
+          fi
 
           ssh -T \
             -i "$ssh_dir/id_deploy" \
