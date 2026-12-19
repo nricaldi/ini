@@ -150,6 +150,17 @@ db_path="${app_state_dir%/}/db.sqlite3"
 static_dir="${app_state_dir%/}/staticfiles"
 health_host="${allowed_hosts%%,*}"
 
+staging_hc_user=""
+staging_hc_pass=""
+if [[ $env_name == staging ]]; then
+    staging_hc_user=$(read_env_value "$env_file" STAGING_HEALTHCHECK_USER)
+    staging_hc_pass=$(read_env_value "$env_file" STAGING_HEALTHCHECK_PASSWORD)
+    if [[ ( -n $staging_hc_user && -z $staging_hc_pass ) || ( -z $staging_hc_user && -n $staging_hc_pass ) ]]; then
+        echo "Both STAGING_HEALTHCHECK_USER and STAGING_HEALTHCHECK_PASSWORD must be set together in $env_file." >&2
+        exit 1
+    fi
+fi
+
 mkdir -p -m 0755 "$base/releases"
 mkdir -p -m 0700 "$base/backups"
 chmod 0700 "$base/backups"
@@ -167,6 +178,7 @@ predeploy_max_contact_id="0"
 phase="init"
 probe_body=""
 probe_hdrs=""
+probe_auth=""
 static_stage_host=""
 target_image_id=""
 
@@ -234,7 +246,7 @@ check_disk_space() {
 
 on_error() {
     local rc=$?
-    rm -f -- "${probe_body:-}" "${probe_hdrs:-}"
+    rm -f -- "${probe_body:-}" "${probe_hdrs:-}" "${probe_auth:-}"
     if [[ -n $backup_file ]]; then
         rm -f -- "${backup_file}.new"
     fi
@@ -275,7 +287,11 @@ on_error() {
                 fi
             fi
             echo "  Failed release dir (preserved): $release" >&2
-            [[ -n $backup_file && -f $backup_file ]] && echo "  Predeploy SQLite backup: $backup_file" >&2
+            echo "  BACKUP_FILE=${backup_file:-<none>}" >&2
+            echo "  PREDEPLOY_MAX_CONTACT_ID=$predeploy_max_contact_id" >&2
+            if [[ -n $previous_release ]]; then
+                echo "  Current (last verified) release: $previous_release${previous_image_ref:+ (image $previous_image_ref)}" >&2
+            fi
             return "$rc"
             ;;
         *)
@@ -283,13 +299,14 @@ on_error() {
             write_metadata || true
             echo "Database was NOT automatically overwritten. Inspect state before rolling back." >&2
             echo "  Failed phase: $failed_phase" >&2
-            echo "  Attempted release: $release" >&2
+            echo "  Failed release dir: $release (metadata: $release/metadata)" >&2
             echo "  Attempted image: $image_ref ($revision)" >&2
-            if [[ -n $backup_file && -f $backup_file ]]; then
-                echo "  Predeploy SQLite backup: $backup_file (PREDEPLOY_MAX_CONTACT_ID=$predeploy_max_contact_id)" >&2
-            fi
+            echo "  BACKUP_FILE=${backup_file:-<none>}" >&2
+            echo "  PREDEPLOY_MAX_CONTACT_ID=$predeploy_max_contact_id" >&2
             if [[ -n $previous_release ]]; then
-                echo "  Last verified release: $previous_release${previous_image_ref:+ (image $previous_image_ref)}" >&2
+                echo "  Current (last verified) release: $previous_release" >&2
+                echo "  Current (last verified) image: ${previous_image_ref:-<unknown>}" >&2
+                echo "  Note: '$base/current' still points to the last verified release; read BACKUP_FILE and PREDEPLOY_MAX_CONTACT_ID from '$release/metadata'." >&2
             fi
             if [[ $failed_phase == starting || $failed_phase == verifying || $failed_phase == promoting ]]; then
                 echo "  WARNING: 'up -d' already ran; live traffic may have written new ContactSubmission rows. Export leads > $predeploy_max_contact_id before restoring any backup." >&2
@@ -590,6 +607,30 @@ if [[ $skip_tls != 1 ]]; then
             test "$status" = 401
             grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
         done
+        if [[ -n $staging_hc_user ]]; then
+            probe_auth=$(mktemp)
+            chmod 0600 "$probe_auth"
+            python3 - "$probe_auth" "$staging_hc_user" "$staging_hc_pass" <<'PY'
+import sys
+path, user, password = sys.argv[1:4]
+esc = f"{user}:{password}".replace("\\", "\\\\").replace('"', '\\"')
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(f'user = "{esc}"\n')
+PY
+            curl --fail --retry 15 --retry-all-errors --retry-max-time 30 \
+                "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
+                "https://${health_host}/" -o "$probe_body"
+            grep -Fq '<title>INI Services</title>' "$probe_body"
+            grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
+
+            curl --fail "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
+                "https://${health_host}/static/style/index.css" -o "$probe_body"
+            test -s "$probe_body"
+            grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
+
+            rm -f -- "$probe_auth"
+            probe_auth=""
+        fi
     fi
 fi
 
