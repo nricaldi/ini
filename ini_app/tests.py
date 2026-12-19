@@ -143,7 +143,7 @@ class SiteFlowsTests(TestCase):
                     current = current / part
                 self.assertTrue(current.is_file(), f'Static image {relative_path!r} is not a file')
 
-        self.assertIn(f'{settings.STATIC_URL}img/Hammer-icon.svg', rendered_srcs['/'])
+        self.assertIn(f'{settings.STATIC_URL}img/hammer-icon.svg', rendered_srcs['/'])
 
     def test_public_testimonial_submission_endpoint_is_disabled(self):
         get_response = self.client.get('/create_review')
