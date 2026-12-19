@@ -874,7 +874,7 @@ jobs:
         run: |
           is_manifest_missing() {
             local ref="$1" out="$2"
-            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|eof|50[0-9]|401|403'; then
+            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|unexpected eof|status[[:space:]]+(401|403|50[0-9])|http[[:space:]]+(401|403|50[0-9])|unexpected status[^0-9]*(401|403|50[0-9])|(401|403|50[0-9])[[:space:]]+(unauthorized|forbidden|internal server|bad gateway|service unavailable|gateway timeout)'; then
               return 1
             fi
             if printf '%s\n' "$out" | grep -qiE 'manifest unknown|manifest_unknown|name_unknown|/manifests/.*404|404.*/manifests/'; then
@@ -1127,7 +1127,7 @@ jobs:
         run: |
           is_manifest_missing() {
             local ref="$1" out="$2"
-            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|eof|50[0-9]|401|403'; then
+            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|unexpected eof|status[[:space:]]+(401|403|50[0-9])|http[[:space:]]+(401|403|50[0-9])|unexpected status[^0-9]*(401|403|50[0-9])|(401|403|50[0-9])[[:space:]]+(unauthorized|forbidden|internal server|bad gateway|service unavailable|gateway timeout)'; then
               return 1
             fi
             if printf '%s\n' "$out" | grep -qiE 'manifest unknown|manifest_unknown|name_unknown|/manifests/.*404|404.*/manifests/'; then
