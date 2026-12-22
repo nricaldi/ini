@@ -26,9 +26,7 @@ for legacy SQLite/media discovery and Resend domain setup.
 ## Bootstrap on the 1 GB Nanode
 
 1. Configure a 2 GB swapfile (`vm.swappiness=10`) and firewall TCP `22`, `80`,
-   `443` (IPv4 + IPv6). Measure actual peak memory (`free -m`, `swapon --show`)
-   during the first staging build—if peak RAM/swap is tight, build off-host or
-   load images via `docker save | ssh docker load`.
+   `443` (IPv4 + IPv6).
 2. Create directories owned by the non-root deploy user (`APP_UID`/`APP_GID`):
 
 ```sh
@@ -53,21 +51,35 @@ cd /srv/ini/proxy && docker compose --project-name ini-proxy --env-file /srv/ini
 
 ## Deploying and resource retention
 
+Routine deployments run automatically from
+`.github/workflows/deployment-smoke.yml`, which publishes digest-pinned images
+to `ghcr.io/nricaldi/ini` and invokes `/usr/local/sbin/ini-deploy` over
+forced-command SSH (automatic on push to `staging`, approval-gated on push to
+`master`, and on-demand via `workflow_dispatch` for redeploys or rollbacks).
+
+For direct host execution (initial pre-DNS production bootstrap or break-glass
+rollback), invoke `/usr/local/sbin/ini-deploy` as root:
+
 ```sh
-bash deploy/deploy-compose.sh staging <ssh-target>
-bash deploy/deploy-compose.sh prod <ssh-target>
+sudo /usr/local/sbin/ini-deploy <staging|prod> -- \
+  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> [release-tag]"
 ```
 
-`update-compose.sh` serializes host builds (`/srv/ini/.build.lock`), reuses
-`ini-web:<12-char-sha>` across `staging -> prod`, verifies the writer stopped
-before taking a `sqlite3` `.backup()`, migrates, collects static files, starts
-`web`, verifies through Caddy HTTPS (set `INI_SKIP_PUBLIC_TLS=1` only for the
-initial pre-DNS cutover deploy), and advances `current` last. For staging,
-also verify an authenticated request from your workstation.
+`ini-deploy` serializes deploys across both environments with a host-wide lock
+(`/srv/ini/.deploy.lock`), pulls immutable GHCR digests, verifies the writer
+stopped before taking a `sqlite3` `.backup()`, migrates, publishes static files
+without following symlinks, starts `web`, verifies through Caddy HTTPS (set
+`INI_SKIP_PUBLIC_TLS=1` only for the initial pre-DNS cutover deploy), and
+promotes `current` last.
 
-**25 GB disk retention**: Compose caps container logs (`10m` x 3). Periodically
-prune old `releases/`, `backups/`, unused `ini-web:*` images (keeping active
-`current` and previous release tags for both envs), and `docker builder prune`.
+**25 GB disk retention**: Compose caps container logs (`10m` x 3). After each
+successful deploy, `ini-deploy` automatically prunes old `releases/` (keeping
+the 5 newest deployed releases plus `current`, `previous`, and any failed
+releases), predeploy `backups/` (keeping the 14 newest plus any backup
+referenced by a kept release while never touching `db.rollback.*` or
+`post-cutover-leads.*`), and unused `ghcr.io/nricaldi/ini` images not
+referenced by `current`, `previous`, unresolved releases, or running containers
+across either environment.
 
 ## Cutover and lead-preserving rollback
 
@@ -77,16 +89,19 @@ prune old `releases/`, `backups/`, unused `ini-web:*` images (keeping active
    transfer `db.sqlite3` to `/srv/ini/prod/state/db.sqlite3`, and record the
    cutover baseline (`SELECT COALESCE(MAX(id), 0) FROM ini_app_testimonial;`,
    `ContactSubmission` baseline = `0`).
-2. **Cutover**: deploy `ini-prod` (`INI_SKIP_PUBLIC_TLS=1 bash deploy/deploy-compose.sh prod <ssh-target>` on first pre-DNS deploy), flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
+2. **Cutover**: deploy `ini-prod` (on the first pre-DNS deploy, run
+   `sudo INI_SKIP_PUBLIC_TLS=1 /usr/local/sbin/ini-deploy prod -- "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> [release-tag]"`
+   as shown in [Section 5 below](#5-first-deploy-bootstrap-behavior--staging-healthcheck-credentials)),
+   flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
    (IPv4 + IPv6), canonical redirect, static files, and an authorized Resend test.
 3. **Rollback to the old Linode (preserving new leads)**:
-   - Hold the prod deploy lock while stopping `ini-prod` `web` (independent of
+   - Hold `/srv/ini/.deploy.lock` while stopping `ini-prod` `web` (independent of
      `current`), confirming zero running writers (so Caddy returns `502` during
      DNS propagation instead of accepting writes), and taking a private
      timestamped SQLite snapshot and CSV lead export:
 
 ```sh
-flock /srv/ini/prod/deploy.lock bash -euo pipefail -c '
+sudo flock /srv/ini/.deploy.lock bash -euo pipefail -c '
   umask 077
   ts=$(date -u +%Y%m%dT%H%M%SZ)
   snap="/srv/ini/prod/backups/db.rollback.${ts}.sqlite3"
@@ -131,8 +146,7 @@ PY
 Production and staging deployments pull immutable GHCR digest references
 (`ghcr.io/nricaldi/ini@sha256:...`) through a restricted root-owned script
 (`/usr/local/sbin/ini-deploy`) invoked via SSH forced commands from unprivileged
-service accounts. `deploy/deploy-compose.sh` and `deploy/update-compose.sh`
-remain intact as a break-glass fallback.
+service accounts.
 
 ### 1. Unprivileged deploy accounts (not in `docker`)
 
@@ -487,14 +501,12 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      deployment corresponds to a single linear commit.
    - Require status checks to pass before merging:
      - `compose-smoke`
-     - `preview-smoke`
      - `shared-proxy-smoke`
      - `image-deploy-smoke`
 2. **`staging` branch protection / ruleset**:
    - Target: `refs/heads/staging`.
-   - Block force-pushes and branch deletions, and require the four smoke checks
-     (`compose-smoke`, `preview-smoke`, `shared-proxy-smoke`,
-     `image-deploy-smoke`) to pass.
+   - Block force-pushes and branch deletions, and require the three smoke checks
+     (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`) to pass.
 3. **Bare SemVer tag ruleset**:
    - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
      the workflow's `on.push.tags` GitHub Actions tag filter pattern
