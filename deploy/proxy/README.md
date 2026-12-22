@@ -133,11 +133,17 @@ PY
      always pass `ssh -T` so no TTY modifies the binary SQLite stream):
 
 ```sh
-umask 077
-ts="20260101T000000Z" # replace with the timestamp printed above
-out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ini-rollback.${ts}.XXXXXX")" || exit 1
-ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/post-cutover-leads.${ts}.csv" > "${out_dir}/post-cutover-leads.${ts}.csv"
-ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/db.rollback.${ts}.sqlite3" > "${out_dir}/db.rollback.${ts}.sqlite3"
+(
+  set -euo pipefail
+  umask 077
+  ts="20260101T000000Z" # replace with the timestamp printed above
+  out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ini-rollback.${ts}.XXXXXX")"
+  ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/post-cutover-leads.${ts}.csv" > "${out_dir}/post-cutover-leads.${ts}.csv.part"
+  ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/db.rollback.${ts}.sqlite3" > "${out_dir}/db.rollback.${ts}.sqlite3.part"
+  mv -- "${out_dir}/post-cutover-leads.${ts}.csv.part" "${out_dir}/post-cutover-leads.${ts}.csv"
+  mv -- "${out_dir}/db.rollback.${ts}.sqlite3.part" "${out_dir}/db.rollback.${ts}.sqlite3"
+  printf 'Saved exports in %s\n' "$out_dir"
+)
 ```
 
      Verify non-empty/row count locally, and reconcile any leads not already
