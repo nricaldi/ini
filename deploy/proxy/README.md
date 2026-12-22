@@ -55,9 +55,12 @@ Routine deployments run automatically from
 `.github/workflows/deployment-smoke.yml`, which publishes digest-pinned images
 to `ghcr.io/nricaldi/ini` and invokes `/usr/local/sbin/ini-deploy` over
 forced-command SSH (automatic to `staging` on push to `master`, approval-gated
-to `production` on publishing a GitHub Release / bare SemVer tag `X.Y.Z` on
-`master`, and on-demand from `master` via `workflow_dispatch` for redeploys or
-rollbacks).
+to `production` when creating/pushing a new bare SemVer tag `X.Y.Z` on a
+`master` commit containing this workflow—including when GitHub creates the tag
+during GitHub Release publication—and on-demand from `master` via
+`workflow_dispatch` for redeploys, rollbacks, or older published images).
+Publishing a GitHub Release for an already-existing tag does not trigger a new
+deployment run.
 
 For direct host execution (initial pre-DNS production bootstrap or break-glass
 rollback), invoke `/usr/local/sbin/ini-deploy` as root (substitute `staging`
@@ -527,14 +530,22 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      - `compose-smoke`
      - `shared-proxy-smoke`
      - `image-deploy-smoke`
-2. **Bare SemVer tag ruleset**:
+2. **Bare SemVer tag rulesets**:
    - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
      the workflow's `on.push.tags` GitHub Actions tag filter pattern
-     `[0-9]+.[0-9]+.[0-9]+`). Target **All tags** (recommended so no tag can be
-     rewritten) or use the `fnmatch` pattern `refs/tags/*.*.*` to cover bare
-     SemVer release tags (e.g. `2.0.1`).
-   - Block tag updates and deletions so published GHCR release aliases remain
-     immutable.
+     `[0-9]+.[0-9]+.[0-9]+`).
+   - **Immutability ruleset (no bypasses)**: target **All tags** (recommended
+     so no tag can be rewritten) or `refs/tags/*.*.*` and block **updates** and
+     **deletions** so published GHCR release aliases remain immutable.
+   - **Creation restriction ruleset**: target `refs/tags/*.*.*` and restrict
+     tag **creation** with a bypass list limited to trusted release actors
+     (repository owner/maintainers). Because a tag push executes the workflow
+     definition from the tagged commit, restricting tag creation prevents
+     untrusted actors from tagging an unmerged commit with a modified workflow
+     that requests the `production` environment. Release actors must verify the
+     target commit is on protected `master` (and includes this workflow) before
+     creating a release tag; use `workflow_dispatch` from `master` for older
+     pre-migration images.
 
 > **Retiring legacy `staging` branch**: Under the single-branch trunk workflow,
 > `master` auto-deploys to `staging` and bare SemVer tags/GitHub Releases deploy

@@ -47,10 +47,13 @@ Deployments follow a single-branch trunk (`master`) and bare SemVer tag
 2. Merging a pull request into `master` publishes (or reuses) an immutable
    image in `ghcr.io/nricaldi/ini` and automatically deploys it to
    `ini-staging` via `/usr/local/sbin/ini-deploy`.
-3. Publishing a GitHub Release (or pushing a bare SemVer tag `X.Y.Z` on a
-   commit reachable from `origin/master`) aliases the already-tested `tree_sha`
-   image in GHCR without rebuilding and triggers an approval-gated deployment
-   to `ini-prod`.
+3. Creating and pushing a new bare SemVer tag `X.Y.Z` (including when GitHub
+   creates that tag during GitHub Release publication) on a `master` commit
+   containing this workflow aliases the already-tested `tree_sha` image in GHCR
+   without rebuilding and triggers an approval-gated deployment to `ini-prod`.
+   Publishing a GitHub Release for an already-existing tag does not start a new
+   run; to deploy an older published image from before this workflow, use
+   `workflow_dispatch` from `master`.
 4. Manual redeploys or rollbacks to either `staging` or `production` can be
    triggered from `master` via **Actions -> Deployment smoke test -> Run
    workflow** (`workflow_dispatch`).
