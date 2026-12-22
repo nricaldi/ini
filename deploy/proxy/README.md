@@ -126,16 +126,18 @@ PY
 ```
 
    - Copy the printed `post-cutover-leads.<ts>.csv` and `db.rollback.<ts>.sqlite3`
-     files to your local workstation while keeping restricted `0600` permissions
-     on both hosts (because `sudo flock` writes them root-owned under `umask 077`,
-     stream them via `sudo cat` over an admin SSH account with passwordless
-     `sudo`—or `scp` as `root` if root SSH is enabled; do not pass `ssh -t`
-     when streaming binary files):
+     files to a fresh private directory on your local workstation while keeping
+     restricted permissions on both hosts (because `sudo flock` writes them
+     root-owned under `umask 077`, stream them via `sudo cat` over an admin SSH
+     alias with passwordless `sudo`—or `scp` as `root` if root SSH is enabled;
+     always pass `ssh -T` so no TTY modifies the binary SQLite stream):
 
 ```sh
 umask 077
-ssh <admin-host> "sudo cat /srv/ini/prod/backups/post-cutover-leads.<ts>.csv" > "post-cutover-leads.<ts>.csv"
-ssh <admin-host> "sudo cat /srv/ini/prod/backups/db.rollback.<ts>.sqlite3" > "db.rollback.<ts>.sqlite3"
+ts="20260101T000000Z" # replace with the timestamp printed above
+out_dir="$(mktemp -d "./ini-rollback.${ts}.XXXXXX")"
+ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/post-cutover-leads.${ts}.csv" > "${out_dir}/post-cutover-leads.${ts}.csv"
+ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/db.rollback.${ts}.sqlite3" > "${out_dir}/db.rollback.${ts}.sqlite3"
 ```
 
      Verify non-empty/row count locally, and reconcile any leads not already
