@@ -142,7 +142,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate configs, deploy via update-compose.sh, and verify routes
+      - name: Validate configs, deploy via ini-deploy.sh, and verify routes
         run: |
           base="$(mktemp -d "$RUNNER_TEMP/ini-shared.XXXXXX")"
           echo "SHARED_BASE=$base" >> "$GITHUB_ENV"
@@ -183,30 +183,34 @@ jobs:
           printf '%s\n' 'RESEND_API_KEY=base-only' > .env
 
           # Verify isolation, pinned proxy IPs, default prod email enabled, and memory/log limits.
+          sample_img="ghcr.io/nricaldi/ini@sha256:$(printf 'a%.0s' {1..64})"
           docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
             -f deploy/proxy/compose.yaml config --format json |
             jq -e '
               .services.proxy as $p |
               ($p.mem_limit | tonumber) == 134217728 and
               $p.logging.options["max-size"] == "10m" and
+              $p.logging.options["max-file"] == "3" and
               ((.networks["prod-proxy"].internal // false) | not) and
               .networks["staging-proxy"].internal == true and
               $p.networks["prod-proxy"].ipv4_address == "172.30.251.2" and
               $p.networks["staging-proxy"].ipv4_address == "172.30.252.2"
             ' > /dev/null
-          APP_IMAGE_TAG=ci-check docker compose --project-name ini-prod --env-file "$base/prod/.env" \
+          APP_IMAGE="$sample_img" docker compose --project-name ini-prod --env-file "$base/prod/.env" \
             -f compose.yaml -f compose.prod.yaml config --format json |
-            jq -e '
+            jq -e --arg img "$sample_img" '
               .services.web as $w |
-              $w.image == "ini-web:ci-check" and ($w.mem_limit | tonumber) == 268435456 and
+              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
+              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
               ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
               $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2"
             ' > /dev/null
-          APP_IMAGE_TAG=ci-check docker compose --project-name ini-staging --env-file "$base/staging/.env" \
+          APP_IMAGE="$sample_img" docker compose --project-name ini-staging --env-file "$base/staging/.env" \
             -f compose.yaml -f compose.staging.yaml config --format json |
-            jq -e '
+            jq -e --arg img "$sample_img" '
               .services.web as $w |
-              $w.image == "ini-web:ci-check" and ($w.mem_limit | tonumber) == 268435456 and
+              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
+              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
               ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
               $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
               ($w.environment | has("RESEND_API_KEY") | not)
@@ -226,41 +230,52 @@ jobs:
           done
           test -s "$ca_cert"
 
-          # Exercise the real deploy-compose.sh -> update-compose.sh entry point via a local mock ssh.
+          # Start a local loopback registry so ini-deploy.sh deploys the built image by digest.
+          docker run -d --name ini-shared-registry -p 127.0.0.1:5000:5000 registry:2
+          for _ in {1..15}; do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then break; fi
+            sleep 1
+          done
+
+          docker build -t 127.0.0.1:5000/nricaldi/ini:shared-smoke .
+          docker push 127.0.0.1:5000/nricaldi/ini:shared-smoke
+          repo_digest="$(docker inspect --format '{{index .RepoDigests 0}}' 127.0.0.1:5000/nricaldi/ini:shared-smoke)"
+          digest="${repo_digest#*@}"
+          docker rmi 127.0.0.1:5000/nricaldi/ini:shared-smoke
+
+          image_ref="ghcr.io/nricaldi/ini@${digest}"
+          pull_ref="127.0.0.1:5000/nricaldi/ini@${digest}"
+          echo "SMOKE_PULL_REF=$pull_ref" >> "$GITHUB_ENV"
           rev="$(git rev-parse HEAD)"
-          tag="${rev:0:12}"
-          echo "SMOKE_IMAGE_TAG=$tag" >> "$GITHUB_ENV"
-          mock_bin="$(mktemp -d "$RUNNER_TEMP/mock-bin.XXXXXX")"
-          cat > "$mock_bin/ssh" <<'SH'
-          #!/usr/bin/env bash
-          unset INI_SKIP_PUBLIC_TLS
-          exec bash -c "$4"
-          SH
-          chmod +x "$mock_bin/ssh"
+          short_sha="${rev:0:12}"
 
-          # 1. Staging deploy builds ini-web:<tag>, verifies Caddy 401/noindex, and sets current.
-          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
-            bash deploy/deploy-compose.sh staging mock-host HEAD
-          test "$(cat "$base/staging/current/revision")" = "$rev"
+          run_deploy() {
+            INI_BASE_DIR="$base" \
+            INI_COMPOSE_DIR="$PWD" \
+            INI_TEST_REGISTRY="127.0.0.1:5000" \
+            INI_DISK_RESERVE_BYTES="67108864" \
+            HEALTHCHECK_CACERT="$ca_cert" \
+            bash deploy/ini-deploy.sh "$@"
+          }
 
-          # 2. Initial prod deploy with INI_SKIP_PUBLIC_TLS=1 (pre-DNS cutover path, no HEALTHCHECK_CACERT)
-          #    reuses ini-web:<tag> and passes prod preflight (email enabled + Resend config).
-          prod_log="$RUNNER_TEMP/prod-deploy.log"
-          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" INI_SKIP_PUBLIC_TLS=1 \
-            bash deploy/deploy-compose.sh prod mock-host HEAD | tee "$prod_log"
-          grep -Fq "Reusing existing image ini-web:${tag}." "$prod_log"
-          test "$(cat "$base/prod/current/revision")" = "$rev"
+          # 1. Staging deploy pulls digest-pinned image, verifies Caddy 401/noindex + auth 200, and promotes current.
+          run_deploy staging -- "${image_ref} ${rev}"
+          grep -Fxq "REVISION=${rev}" "$base/staging/current/metadata"
+
+          # 2. Initial prod deploy with INI_SKIP_PUBLIC_TLS=1 (pre-DNS cutover path)
+          #    passes prod preflight (email enabled + Resend config) and promotes current.
+          INI_SKIP_PUBLIC_TLS=1 run_deploy prod -- "${image_ref} ${rev}"
+          grep -Fxq "REVISION=${rev}" "$base/prod/current/metadata"
 
           # 3. Routine prod redeploy verifies writer stop, predeploy SQLite backup, and Caddy HTTPS probe.
-          PATH="$mock_bin:$PATH" INI_BASE_DIR="$base" HEALTHCHECK_CACERT="$ca_cert" \
-            bash deploy/deploy-compose.sh prod mock-host HEAD
-          compgen -G "$base/prod/backups/db.*.${tag}.sqlite3" > /dev/null
+          run_deploy prod -- "${image_ref} ${rev}"
+          compgen -G "$base/prod/backups/db.*.${short_sha}.sqlite3" > /dev/null
 
           # Suppress outbound Resend only before the /send_mail smoke POSTs so CI never hits api.resend.com.
           printf '%s\n' 'DJANGO_DISABLE_CONTACT_EMAIL=1' >> "$base/prod/.env"
-          (cd "$base/prod/current" && APP_IMAGE_TAG="$tag" docker compose --project-name ini-prod \
+          APP_IMAGE="$pull_ref" docker compose --project-name ini-prod \
             --env-file "$base/prod/.env" -f compose.yaml -f compose.prod.yaml \
-            up -d --no-build --force-recreate web)
+            up -d --no-build --pull never --force-recreate web
 
           curl_proxy() {
             curl --max-time 5 \
@@ -332,12 +347,13 @@ jobs:
             cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
             [ -n "$cids" ] && docker rm -f $cids || true
           done
+          docker rm -f ini-shared-registry || true
           if [ -f deploy/proxy/.env ]; then
             docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
               -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
             rm -f deploy/proxy/.env
           fi
-          [ -n "${SMOKE_IMAGE_TAG:-}" ] && docker rmi -f "ini-web:${SMOKE_IMAGE_TAG}" || true
+          [ -n "${SMOKE_PULL_REF:-}" ] && docker rmi -f "$SMOKE_PULL_REF" || true
           rm -f .env
           [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
 
