@@ -29,31 +29,42 @@ install `requirements.txt`, and use `manage.py` directly. Set
 so you don't modify the database tracked in Git. Set environment variables in
 your shell for native runs.
 
-## Private staging preview
+## Staging and production deployment
 
-The [staging preview](https://staging.iniservices.com/) runs on the Linode as
-`brok`. Gunicorn listens on `127.0.0.1:18000`, and Apache provides HTTPS and
-the preview password. Staging has its own SQLite database, and
-contact submissions skip email delivery.
+Both [staging](https://staging.iniservices.com/) (`ini-staging`) and production
+([www.iniservices.com](https://www.iniservices.com/), `ini-prod`) run as isolated
+Docker Compose stacks behind a shared Caddy proxy (`ini-proxy`) on the Ubuntu
+24.04 Nanode. Staging is protected by HTTP Basic Auth and `X-Robots-Tag:
+noindex, nofollow`, uses its own SQLite database, and disables contact emails.
 
-1. From your checkout, make sure you can run `ssh ini-staging`. Set up that
-   alias in `~/.ssh/config` with `HostName 74.207.235.62`, `User brok`, and
-   `IdentityFile` pointing to your authorized SSH key. If you already use
-   another alias, pass it as `STAGING_SSH=your-alias` to the Make commands.
-2. Merge the changes into `staging` and wait for the smoke checks to pass.
-3. Run `make staging-deploy`. It fetches the latest `staging` commit, verifies
-   email suppression, backs up the staging database, applies migrations,
-   collects static files, and restarts the staging service. If migration or
-   the localhost health check fails, it restores the previous release.
-4. Open the staging URL and confirm it loads with the preview login. Use
-   `make staging-status` for the deployed revision and service status, or
-   `make staging-logs` for the last 50 journal entries.
+Deployments are automated through
+[`.github/workflows/deployment-smoke.yml`](.github/workflows/deployment-smoke.yml):
 
-Routine deploys assume the Linode already has `ini-staging.service` enabled
-for `brok`, Python 3.11 in `~/ini-staging/runtime/python`, and the preview
-settings in `~/ini-staging/staging.env`. Releases and their database backups
-are kept under `~/ini-staging/releases/`. If you need an isolated preview on
-a different host, see the [Docker Compose setup](deploy/preview/README.md).
+1. Smoke checks (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`)
+   verify the Compose stacks, proxy isolation, and `ini-deploy` lifecycle on
+   every pull request and pushes to `staging` or `master`.
+2. Pushing to `staging` publishes an immutable image to
+   `ghcr.io/nricaldi/ini` and automatically deploys it to `ini-staging` via
+   `/usr/local/sbin/ini-deploy`.
+3. Merging to `master` publishes or reuses the digest-pinned image and triggers
+   an approval-gated deployment to `ini-prod`.
+4. Manual redeploys or rollbacks can be triggered from **Actions -> Deployment
+   smoke test -> Run workflow** (`workflow_dispatch`).
+
+For Nanode bootstrap, `ini-deploy` installation, GitHub Environments/rulesets
+governance, and lead-preserving rollback runbooks, see
+[`deploy/proxy/README.md`](deploy/proxy/README.md).
+
+To inspect running stacks from a workstation using an admin SSH alias with
+`sudo` and Docker access (default `ini-nanode`, override with
+`NANODE_SSH=<alias>`; do not use the restricted `ini-deploy-*` accounts):
+
+```sh
+make staging-status
+make prod-status
+make staging-logs
+make prod-logs
+```
 
 ## Deploy on Linode
 
@@ -140,7 +151,7 @@ backend. If email delivery fails or is misconfigured, the lead is still retained
 in SQLite and the visitor still receives a confirmation response
 (`Your message has been received.`). If saving the lead itself fails, the form
 returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
-(as in staging preview), submissions are saved without contacting Resend.
+(as in staging), submissions are saved without contacting Resend.
 
 ### Resend setup
 
@@ -160,7 +171,7 @@ returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
    uses `DJANGO_EMAIL_TIMEOUT` (10 seconds by default) for HTTP requests.
    A successful connectivity check alone cannot verify authenticated sending.
 5. Apply migrations through `0007_contactsubmission`. Keep
-   `DJANGO_DISABLE_CONTACT_EMAIL=1` in preview. For an authorized live test,
+   `DJANGO_DISABLE_CONTACT_EMAIL=1` in staging. For an authorized live test,
    check the provider event and the recipient inbox separately.
 
 ### Trusted proxies
@@ -169,21 +180,21 @@ returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
   `127.0.0.1,::1`) allowed to supply `X-Forwarded-For`. Ensure your reverse
   proxy appends the real client IP so rate limiting neither allows header
   spoofing nor triggers proxy-wide lockouts:
-  - **Native host proxy** (such as staging with Gunicorn on `127.0.0.1:18000`
-    behind host Apache): the default `127.0.0.1,::1` matches the loopback peer.
-  - **Docker Compose behind a host reverse proxy** (`compose.yaml`): because
-    Docker forwards host loopback traffic (`127.0.0.1:${APP_PORT:-8000}:8000`)
-    across the bridge, the container sees the Compose network gateway IP (for
-    example `172.18.0.1`), not `127.0.0.1`. Find the gateway with
+  - **Shared Caddy proxy** (`deploy/proxy/`, `compose.prod.yaml`,
+    `compose.staging.yaml`): Caddy is assigned dedicated static IPs on isolated
+    proxy networks (`172.30.251.2` for `ini-prod`, `172.30.252.2` for
+    `ini-staging`) and each `web` service automatically sets
+    `DJANGO_TRUSTED_PROXIES` to its corresponding Caddy-only address.
+  - **Standalone Docker Compose behind a host reverse proxy** (`compose.yaml`):
+    because Docker forwards host loopback traffic
+    (`127.0.0.1:${APP_PORT:-8000}:8000`) across the bridge, the container sees
+    the Compose network gateway IP (for example `172.18.0.1`), not `127.0.0.1`.
+    Find the gateway with
     `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`
     and set `DJANGO_TRUSTED_PROXIES` to that single IP. For safety, keep the
     published port bound to `127.0.0.1`, never trust broad private ranges (such
     as `172.16.0.0/12` or `0.0.0.0/0`), and ensure the host reverse proxy
     overwrites or appends `X-Forwarded-For` with the real client IP.
-  - **Compose HTTPS preview** (`compose.preview.yaml`): Caddy is assigned a
-    dedicated static IP on the internal `app` network (`PREVIEW_PROXY_IP`,
-    default `172.30.250.2`) and `web` automatically sets
-    `DJANGO_TRUSTED_PROXIES` to that Caddy-only address.
 
 ### Monitoring and admin inspection
 
