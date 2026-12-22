@@ -11,9 +11,13 @@ for legacy SQLite/media discovery and Resend domain setup.
   `80`/`443`, `ini_prod_proxy` (`172.30.251.0/28`, Caddy `172.30.251.2`,
   egress enabled for ACME and Resend), and `ini_staging_proxy`
   (`172.30.252.0/28`, `internal: true`, Caddy `172.30.252.2`, zero egress).
-- `/srv/ini/{prod,staging}/`: `.env` (`0600`), `backups/`, `releases/`,
-  `current -> releases/<last-verified>` (last verified release symlink), `state/`
+- `/srv/ini/{prod,staging}/`: `.env` (`0600`), `backups/` (`0700`), `releases/`,
+  `current -> releases/<last-verified>` (last verified release symlink),
+  `previous -> releases/<prior-verified>`, `verified-digests`, and `state/`
   (`db.sqlite3`, `staticfiles/`).
+- `/srv/ini/compose/`: root-owned (`0755`, files `0644`) host-managed Compose
+  files (`compose.yaml`, `compose.prod.yaml`, `compose.staging.yaml`) used by
+  `/usr/local/sbin/ini-deploy`.
 - Production serves `https://www.iniservices.com` and permanently redirects
   `https://iniservices.com` -> `https://www.iniservices.com{uri}` (matching
   live). Staging enforces `basic_auth` (`header_up -Authorization`),
@@ -110,9 +114,432 @@ PY
      has no `ContactSubmission` table).
    - Start Apache on the old Linode and revert `iniservices.com` + `www.iniservices.com`
      `A`+`AAAA` records.
-4. **Same-host release rollback**: if a deploy fails **before** `up -d` (no live
-   writes), restore the printed predeploy backup via `sqlite3 .backup()`, run
-   `collectstatic` and `up -d --no-build` from `$previous_release` with
-   `APP_IMAGE_TAG=$(cut -c1-12 "$previous_release/revision")`. If traffic already
-   hit the new release, stop `web`, snapshot live `db.sqlite3`, and export new
-   `ContactSubmission` rows before restoring.
+4. **Same-host release rollback**:
+   - **Schema-compatible rollback** (normal case): deploy the previous verified
+     digest from `/srv/ini/<env>/verified-digests` via `ini-deploy`. Because
+     `ini-deploy` never overwrites `db.sqlite3`, any leads collected after
+     cutover are preserved in place.
+   - **Pre-`migrate` failure**: if a deploy fails during writer stop or backup
+     (before `migrate`), `ini-deploy` automatically attempts to restart the
+     previous verified image because `db.sqlite3` is untouched.
+   - **Post-`migrate` / incompatible-schema rollback**: see the
+     [Incompatible-rollback lead reconciliation runbook](#incompatible-rollback-lead-reconciliation-runbook)
+     below. Never overwrite `db.sqlite3` without exporting new leads first.
+
+## Image-pinned host deployment (`ini-deploy`)
+
+Production and staging deployments pull immutable GHCR digest references
+(`ghcr.io/nricaldi/ini@sha256:...`) through a restricted root-owned script
+(`/usr/local/sbin/ini-deploy`) invoked via SSH forced commands from unprivileged
+service accounts. `deploy/deploy-compose.sh` and `deploy/update-compose.sh`
+remain intact as a break-glass fallback.
+
+### 1. Unprivileged deploy accounts (not in `docker`)
+
+Create separate password-locked accounts for staging and prod using `/bin/sh` as
+their login shell. OpenSSH invokes `authorized_keys` forced `command="..."`
+entries through the user's login shell, so `/usr/sbin/nologin` would exit before
+running the wrapper; confinement is enforced by root-owned
+`/etc/ssh/authorized_keys/%u`, `restrict`, and `PasswordAuthentication no`. Do
+**not** add either account to the `docker` or `sudo` groups:
+
+```sh
+sudo useradd --system --create-home --shell /bin/sh ini-deploy-staging
+sudo useradd --system --create-home --shell /bin/sh ini-deploy-prod
+```
+
+### 2. Root-owned scripts, wrappers, and host-managed Compose files
+
+Install `deploy/ini-deploy.sh` and host-managed Compose files as `root:root`:
+
+```sh
+sudo install -d -m 0755 -o root -g root /srv/ini/compose
+sudo install -m 0644 -o root -g root \
+  compose.yaml compose.prod.yaml compose.staging.yaml /srv/ini/compose/
+sudo install -m 0755 -o root -g root deploy/ini-deploy.sh /usr/local/sbin/ini-deploy
+```
+
+Create minimal root-owned wrappers so each SSH account can only deploy its own
+environment and passes `SSH_ORIGINAL_COMMAND` verbatim without shell expansion:
+
+```sh
+sudo tee /usr/local/sbin/ini-deploy-staging >/dev/null <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+exec sudo -n /usr/local/sbin/ini-deploy staging -- "${SSH_ORIGINAL_COMMAND:-}"
+SH
+
+sudo tee /usr/local/sbin/ini-deploy-prod >/dev/null <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+exec sudo -n /usr/local/sbin/ini-deploy prod -- "${SSH_ORIGINAL_COMMAND:-}"
+SH
+
+sudo chmod 0755 /usr/local/sbin/ini-deploy-staging /usr/local/sbin/ini-deploy-prod
+sudo chown root:root /usr/local/sbin/ini-deploy-staging /usr/local/sbin/ini-deploy-prod
+```
+
+### 3. Minimal `sudoers` rule
+
+Install `/etc/sudoers.d/ini-deploy` (`0440`, validated with `visudo -c`).
+`env_reset` ensures unprivileged callers cannot inject `INI_*`, `DOCKER_*`, or
+`COMPOSE_*` environment overrides:
+
+```sudoers
+Defaults:ini-deploy-staging env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults:ini-deploy-prod    env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+ini-deploy-staging ALL=(root) NOPASSWD: /usr/local/sbin/ini-deploy staging -- *
+ini-deploy-prod    ALL=(root) NOPASSWD: /usr/local/sbin/ini-deploy prod -- *
+```
+
+### 4. Root-owned SSH `authorized_keys` and `sshd_config.d`
+
+Store deploy keys under `/etc/ssh/authorized_keys/%u` owned by `root:root`
+(`0644` files inside a `0755` directory) so the deploy accounts cannot modify
+their own authorized keys or remove the forced `command=` restriction:
+
+```sh
+sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys
+```
+
+Example `/etc/ssh/authorized_keys/ini-deploy-staging` (repeat for
+`ini-deploy-prod` with `/usr/local/sbin/ini-deploy-prod` and its own key):
+
+```text
+command="/usr/local/sbin/ini-deploy-staging",restrict ssh-ed25519 AAAA... ini-deploy-staging
+```
+
+Configure `/etc/ssh/sshd_config.d/ini-deploy.conf` and reload `sshd` after
+`sudo sshd -t`:
+
+```sshdconfig
+Match User ini-deploy-staging,ini-deploy-prod
+    AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AllowAgentForwarding no
+    AllowTcpForwarding no
+    PermitTunnel no
+    PermitTTY no
+    X11Forwarding no
+```
+
+Verify the forced-command confinement from a workstation holding the deploy key:
+
+```sh
+# 1. Interactive shell and arbitrary commands must be rejected by ini-deploy (exit 2):
+ssh -T ini-deploy-staging@<host> 'id'
+ssh -T ini-deploy-staging@<host>
+
+# 2. A valid digest-pinned deploy command reaches /usr/local/sbin/ini-deploy-staging:
+ssh -T ini-deploy-staging@<host> \
+  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> <optional-tag>"
+```
+
+### 5. First-deploy bootstrap behavior & staging healthcheck credentials
+
+When deploying an environment for the first time (no `/srv/ini/<env>/current`
+symlink and no existing `state/db.sqlite3`):
+
+- `ini-deploy` sees no running `web` container and no non-empty `db.sqlite3`,
+  records `BACKUP_FILE=` and `PREDEPLOY_MAX_CONTACT_ID=0` in the release
+  `metadata`, runs `migrate --noinput` to initialize SQLite, validates and
+  publishes `staticfiles/` owned `root:root` (`0755`/`0644`, mounted read-only
+  at `/state/staticfiles` inside `web`), starts `web`, runs the container health
+  probe, and promotes `current`.
+- On staging, configure `STAGING_HEALTHCHECK_USER` and
+  `STAGING_HEALTHCHECK_PASSWORD` in `/srv/ini/staging/.env` (host-only; not
+  forwarded into the `web` container) so `ini-deploy` verifies both
+  unauthenticated `401` + `X-Robots-Tag: noindex, nofollow` and authenticated
+  `200` responses for `/` and `/static/style/index.css` through Caddy.
+- For an initial production deploy **before** public DNS/ACME TLS is active, run
+  directly on the host as root with `INI_SKIP_PUBLIC_TLS=1`:
+
+```sh
+sudo INI_SKIP_PUBLIC_TLS=1 /usr/local/sbin/ini-deploy prod -- \
+  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> <optional-tag>"
+```
+
+## Incompatible-rollback lead reconciliation runbook
+
+Use this procedure **only** when a release applied an irreversible/incompatible
+database schema migration **and** live traffic already hit the new release (so
+`db.sqlite3` may contain `ContactSubmission` rows created after the predeploy
+backup).
+
+### 1. Identify the correct metadata source (never `source` metadata files)
+
+The metadata location depends on whether `ini-deploy` promoted `current` before
+you rolled back:
+
+- **Failed-cutover recovery (failure occurred before promotion)**:
+  - `/srv/ini/prod/current` still points to the **last verified release**.
+  - Read `BACKUP_FILE` and `PREDEPLOY_MAX_CONTACT_ID` from the **failed
+    attempt's release dir** (printed by `ini-deploy` on failure as
+    `Failed release dir: /srv/ini/prod/releases/<ts>-<sha>.<rand>`).
+  - Read the rollback target (`IMAGE_REF`, `REVISION`) from
+    `/srv/ini/prod/current/metadata`.
+
+```sh
+cat /srv/ini/prod/releases/<failed-release-dir>/metadata   # BACKUP_FILE, PREDEPLOY_MAX_CONTACT_ID
+cat /srv/ini/prod/current/metadata                         # rollback target IMAGE_REF, REVISION
+```
+
+- **Post-promotion rollback (new release already promoted to `current`)**:
+  - Read `BACKUP_FILE` and `PREDEPLOY_MAX_CONTACT_ID` from
+    `/srv/ini/prod/current/metadata`.
+  - Read the rollback target (`IMAGE_REF`, `REVISION`) from
+    `/srv/ini/prod/previous/metadata`.
+
+```sh
+cat /srv/ini/prod/current/metadata    # BACKUP_FILE, PREDEPLOY_MAX_CONTACT_ID
+cat /srv/ini/prod/previous/metadata   # rollback target IMAGE_REF, REVISION
+```
+
+### 2. Hold `/srv/ini/.deploy.lock` continuously across stop, snapshot/export, restore, and lead reconciliation
+
+Hold `/srv/ini/.deploy.lock` in a **single continuous locked shell** from
+stopping writers through live snapshot/export, off-host copy verification,
+WAL/SHM cleanup + predeploy backup restore, and lead re-import so no concurrent
+deploy or container can write to `db.sqlite3` between export and replacement:
+
+```sh
+sudo flock -w 300 /srv/ini/.deploy.lock bash -euo pipefail -c '
+  umask 077
+  env_name="prod"
+  base="/srv/ini/${env_name}"
+  db="${base}/state/db.sqlite3"
+  backup="<BACKUP_FILE>"                          # from Step 1
+  predeploy_max_id="<PREDEPLOY_MAX_CONTACT_ID>"   # from Step 1
+  app_uid="$(awk -F= '\''$1=="APP_UID"{print $2}'\'' "${base}/.env")"
+  app_gid="$(awk -F= '\''$1=="APP_GID"{print $2}'\'' "${base}/.env")"
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  snap="${base}/backups/db.rollback.${ts}.sqlite3"
+  csv="${base}/backups/post-cutover-leads.${ts}.csv"
+  sha_file="${base}/backups/post-cutover-leads.${ts}.sha256"
+
+  # A. Stop writers and assert zero running web containers.
+  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-${env_name} --filter label=com.docker.compose.service=web)
+  [ -z "$ids" ] || docker stop $ids
+  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-${env_name} --filter label=com.docker.compose.service=web)
+  test -z "$ids"
+
+  # B. Consistent live SQLite .backup() + schema-aware lead export.
+  python3 - "$db" "${snap}.new" "$csv" "$predeploy_max_id" <<'\''PY'\''
+import csv, sqlite3, sys
+from contextlib import closing
+
+db_path, snap_path, csv_path, min_id = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+with closing(sqlite3.connect(db_path)) as src, closing(sqlite3.connect(snap_path)) as dst:
+    src.backup(dst)
+
+with closing(sqlite3.connect(snap_path)) as conn:
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(ini_app_contactsubmission)")]
+    required = ["id", "name", "email", "message", "created_at"]
+    missing = [c for c in required if c not in cols]
+    if missing:
+        raise SystemExit(f"Unexpected ContactSubmission schema; missing columns: {missing}")
+    query = f"SELECT {', '.join(cols)} FROM ini_app_contactsubmission WHERE id > ? ORDER BY id"
+    rows = conn.execute(query, (min_id,)).fetchall()
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(cols)
+        writer.writerows(rows)
+    print(f"Exported {len(rows)} ContactSubmission rows (id > {min_id}) with columns: {cols}")
+PY
+
+  mv -- "${snap}.new" "$snap"
+  sha256sum "$snap" "$csv" | tee "$sha_file"
+  sha256sum -c "$sha_file"
+
+  # C. Pause while holding .deploy.lock so you can scp $snap, $csv, and $sha_file
+  #    off-host and verify row count + sha256sum -c locally before replacing db.sqlite3.
+  read -r -p "Copy $snap, $csv, and $sha_file off-host and verify checksums. Type RESTORE to continue: " confirm
+  test "$confirm" = "RESTORE"
+
+  # D. Clean WAL/SHM sidecars and restore the predeploy SQLite backup.
+  rm -f -- "${db}-wal" "${db}-shm"
+  python3 - "$backup" "${db}.restore" <<'\''PY'\''
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as src, closing(sqlite3.connect(sys.argv[2])) as dst:
+    src.backup(dst)
+PY
+  chown "${app_uid:-1000}:${app_gid:-1000}" "${db}.restore"
+  chmod 0640 "${db}.restore"
+  mv -f -- "${db}.restore" "$db"
+  rm -f -- "${db}-wal" "${db}-shm"
+
+  # E. Re-import exported leads into the restored DB inside a single transaction
+  #    before any writer starts (preserving created_at and avoiding duplicates).
+  python3 - "$db" "$csv" <<'\''PY'\''
+import csv, sqlite3, sys
+from contextlib import closing
+
+db_path, csv_path = sys.argv[1], sys.argv[2]
+with open(csv_path, newline="", encoding="utf-8") as fh:
+    rows = list(csv.DictReader(fh))
+
+with closing(sqlite3.connect(db_path)) as conn:
+    target_cols = [c for c in ("name", "email", "message", "created_at")
+                   if c in {r[1] for r in conn.execute("PRAGMA table_info(ini_app_contactsubmission)")}]
+    placeholders = ", ".join("?" for _ in target_cols)
+    sql = f"INSERT INTO ini_app_contactsubmission ({', '.join(target_cols)}) VALUES ({placeholders})"
+    with conn:
+        for row in rows:
+            exists = conn.execute(
+                "SELECT 1 FROM ini_app_contactsubmission WHERE name=? AND email=? AND message=? AND created_at=?",
+                (row["name"], row["email"], row["message"], row["created_at"]),
+            ).fetchone()
+            if not exists:
+                conn.execute(sql, [row[c] for c in target_cols])
+    print(f"Reconciled {len(rows)} exported lead(s) into restored DB.")
+PY
+'
+```
+
+### 3. Start the rollback target image via `ini-deploy`
+
+Once the locked restore and lead reconciliation finish, deploy the rollback
+target (`IMAGE_REF` and `REVISION` from Step 1) via `ini-deploy` (which
+republishes matching static files, verifies health, and updates `current`), and
+inspect `post-cutover-leads.<ts>.csv` against delivered Resend emails to confirm
+no lead notification was missed:
+
+```sh
+sudo /usr/local/sbin/ini-deploy prod -- \
+  "<ROLLBACK_IMAGE_REF> <ROLLBACK_REVISION> rollback"
+```
+
+## GitHub Actions governance & rollout checklist
+
+One-time operator setup required before automated staging deploys, manually
+approved production deploys, and `workflow_dispatch` rollbacks can run from
+`.github/workflows/deployment-smoke.yml`.
+
+### 1. Generate Ed25519 deploy keys and capture `known_hosts`
+
+Generate two **separate** passwordless Ed25519 keys (one per environment; never
+reuse the staging key for production):
+
+```sh
+umask 077
+ssh-keygen -t ed25519 -N "" -C "ini-deploy-staging" -f ./ini-deploy-staging
+ssh-keygen -t ed25519 -N "" -C "ini-deploy-prod"    -f ./ini-deploy-prod
+```
+
+Install the **public** keys into root-owned `/etc/ssh/authorized_keys/` on the
+Nanode (as configured in [Section 4 above](#4-root-owned-ssh-authorized_keys-and-sshd_configd)):
+
+```sh
+# On the Nanode (replace AAAA... with each generated .pub key):
+sudo tee /etc/ssh/authorized_keys/ini-deploy-staging >/dev/null <<'EOF'
+command="/usr/local/sbin/ini-deploy-staging",restrict ssh-ed25519 AAAA... ini-deploy-staging
+EOF
+sudo tee /etc/ssh/authorized_keys/ini-deploy-prod >/dev/null <<'EOF'
+command="/usr/local/sbin/ini-deploy-prod",restrict ssh-ed25519 AAAA... ini-deploy-prod
+EOF
+sudo chmod 0644 /etc/ssh/authorized_keys/ini-deploy-staging /etc/ssh/authorized_keys/ini-deploy-prod
+sudo chown root:root /etc/ssh/authorized_keys/ini-deploy-staging /etc/ssh/authorized_keys/ini-deploy-prod
+```
+
+Capture the host key for `DEPLOY_KNOWN_HOSTS` and verify its fingerprint
+against `/etc/ssh/ssh_host_ed25519_key.pub` on the Nanode before saving it as a
+secret (replace `<host>` and `<port>` as needed; omit `-p <port>` if using port `22`):
+
+```sh
+ssh-keyscan -p <port> -t ed25519 <host> > ./deploy_known_hosts
+ssh-keygen -lf ./deploy_known_hosts
+# Compare against the Nanode:
+# ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Delete the local private key files (`ini-deploy-staging`, `ini-deploy-prod`)
+after storing them in the GitHub Environment secrets below.
+
+### 2. Configure GitHub Environments (`staging` and `production`)
+
+Create two Environments under **Settings -> Environments**:
+
+| Setting | `staging` | `production` |
+| --- | --- | --- |
+| Deployment branches | Selected branches: `staging` | Selected branches: `master` |
+| Required reviewers | None (automatic deploy on push to `staging`) | Enabled (add repository owner/maintainers) |
+| Prevent self-review | N/A | **Disabled** if you are the sole reviewer (otherwise you cannot approve your own deploys) |
+| `DEPLOY_SSH_KEY` | Contents of `ini-deploy-staging` private key | Contents of `ini-deploy-prod` private key |
+| `DEPLOY_HOST` | Nanode hostname or IP | Nanode hostname or IP |
+| `DEPLOY_USER` | `ini-deploy-staging` | `ini-deploy-prod` |
+| `DEPLOY_KNOWN_HOSTS` | Verified `ssh-keyscan` output | Verified `ssh-keyscan` output |
+| `DEPLOY_PORT` *(optional)* | Custom SSH port (defaults to `22` if unset) | Custom SSH port (defaults to `22` if unset) |
+
+### 3. Configure repository rulesets & branch protection
+
+Configure the following rules under **Settings -> Rules -> Rulesets** (and
+**Settings -> General -> Pull Requests**):
+
+1. **`master` branch ruleset**:
+   - Target: `refs/heads/master`.
+   - Block direct pushes, block force-pushes, and block branch deletions.
+   - Require a pull request before merging.
+   - Enforce **squash merge only** (disable merge commits and rebase merges in
+     repository settings or ruleset allowed merge methods) so every production
+     deployment corresponds to a single linear commit.
+   - Require status checks to pass before merging:
+     - `compose-smoke`
+     - `preview-smoke`
+     - `shared-proxy-smoke`
+     - `image-deploy-smoke`
+2. **`staging` branch protection / ruleset**:
+   - Target: `refs/heads/staging`.
+   - Block force-pushes and branch deletions, and require the four smoke checks
+     (`compose-smoke`, `preview-smoke`, `shared-proxy-smoke`,
+     `image-deploy-smoke`) to pass.
+3. **Bare SemVer tag ruleset**:
+   - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
+     the workflow's `on.push.tags` GitHub Actions tag filter pattern
+     `[0-9]+.[0-9]+.[0-9]+`). Target **All tags** (recommended so no tag can be
+     rewritten) or use the `fnmatch` pattern `refs/tags/*.*.*` to cover bare
+     SemVer release tags (e.g. `2.0.1`).
+   - Block tag updates and deletions so published GHCR release aliases remain
+     immutable.
+
+### 4. Make `ghcr.io/nricaldi/ini` public on first publish
+
+On the first push to `staging` or `master`, `publish-image` creates the
+`ghcr.io/nricaldi/ini` package (private by default in GitHub Packages). Because
+`deploy-staging` starts automatically right after `publish-image`, an
+unauthenticated pull on the Nanode will fail with `unauthorized` until the
+package is made public. Choose either bootstrap order:
+
+- **Publish first (recommended)**: push to `staging` before adding the
+  `staging` Environment secrets (or with `staging` temporarily requiring a
+  reviewer), let `publish-image` create `ghcr.io/nricaldi/ini`, switch package
+  visibility to **Public**, and then finish enabling automatic `staging`
+  deploys.
+- **Rerun after visibility change**: if `deploy-staging` already ran and failed
+  pulling the private package, switch visibility to **Public** and rerun the
+  failed `deploy-staging` job (or dispatch it manually via `workflow_dispatch`).
+
+To change visibility:
+
+1. Open the `ini` package under **GitHub -> Packages -> Package settings**.
+2. Change package visibility to **Public** (the image contains only public
+   source/static assets and is scanned before push for forbidden secret/state
+   files). This lets `/usr/local/sbin/ini-deploy` pull immutable digests without
+   storing registry credentials on the Nanode.
+
+### 5. Manual rollback / redeploy via `workflow_dispatch`
+
+To redeploy or roll back a previously published GHCR image without pushing a
+new commit:
+
+1. Open **Actions -> Deployment smoke test -> Run workflow**.
+2. Select the matching branch:
+   - `staging` branch when `environment = staging`
+   - `master` branch when `environment = production` (still pauses for
+     `production` Required Reviewers approval)
+3. Set `image_ref` to a bare GHCR tag (e.g. `2.0.1` or `sha-<40-hex>`) or an
+   immutable digest (`ghcr.io/nricaldi/ini@sha256:<64-hex>`). The workflow
+   resolves tags once against `ghcr.io/nricaldi/ini` and sends only the pinned
+   digest to `/usr/local/sbin/ini-deploy`.

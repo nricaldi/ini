@@ -18,6 +18,8 @@ incoming="$PWD/app.tar"
 for path in "$base/state" "$base/state/staticfiles" "$base/backups"; do test -d "$path"; done
 test -f "$env_file"
 
+exec 7>"$root_dir/.deploy.lock"
+flock -n 7 || { echo "Host deploy lock ($root_dir/.deploy.lock) is held by another operation." >&2; exit 1; }
 exec 9>"$base/deploy.lock"
 flock -n 9 || { echo "Another $env_name deploy is running." >&2; exit 1; }
 
@@ -34,7 +36,7 @@ mkdir -p "$base/releases"
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 release=$(mktemp -d "$base/releases/${timestamp}-${image_tag}.XXXXXX")
 previous_release=$([[ -L $base/current ]] && readlink -f "$base/current" || true)
-backup_file="" probe_body="" probe_hdrs="" stopped_writer=false
+backup_file="" probe_body="" probe_hdrs="" static_stage="" stopped_writer=false
 
 compose() {
     (cd "$release" && APP_IMAGE_TAG="$image_tag" docker compose --project-name "$project" \
@@ -50,6 +52,7 @@ running_web_ids() {
 on_error() {
     local rc=$?
     rm -f -- "$probe_body" "$probe_hdrs"
+    [[ -n $static_stage && -d $static_stage ]] && rm -rf -- "$static_stage"
     if (( rc == 0 )); then return; fi
     echo "Deploy failed for $env_name ($revision)." >&2
     if ! "$stopped_writer"; then
@@ -119,7 +122,34 @@ PY
 fi
 
 compose run -T --rm --no-deps web python manage.py migrate --noinput
-compose run -T --rm --no-deps web python manage.py collectstatic --clear --noinput --verbosity 0
+static_stage=$(mktemp -d "${APP_STATE_DIR%/}/.staticfiles-stage.XXXXXX")
+if [[ $(id -u) -eq 0 ]]; then
+    chown "${APP_UID:-1000}:${APP_GID:-1000}" "$static_stage"
+fi
+chmod 0700 "$static_stage"
+compose run -T --rm --no-deps -e "DJANGO_STATIC_ROOT=/state/$(basename "$static_stage")" \
+    web python manage.py collectstatic --clear --noinput --verbosity 0
+python3 - "$static_stage" "${APP_STATE_DIR%/}/staticfiles" <<'PY'
+import os, shutil, sys
+
+src_root, dst_root = sys.argv[1], sys.argv[2]
+for entry in os.listdir(dst_root):
+    p = os.path.join(dst_root, entry)
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+    else:
+        os.unlink(p)
+for entry in os.listdir(src_root):
+    src = os.path.join(src_root, entry)
+    dst = os.path.join(dst_root, entry)
+    if os.path.isdir(src):
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+PY
+rm -rf -- "$static_stage"
+static_stage=""
+chmod -R a+rX "${APP_STATE_DIR%/}/staticfiles"
 compose up -d --no-build web
 
 wait_container() {
