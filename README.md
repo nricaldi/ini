@@ -37,19 +37,23 @@ Docker Compose stacks behind a shared Caddy proxy (`ini-proxy`) on the Ubuntu
 24.04 Nanode. Staging is protected by HTTP Basic Auth and `X-Robots-Tag:
 noindex, nofollow`, uses its own SQLite database, and disables contact emails.
 
-Deployments are automated through
+Deployments follow a single-branch trunk (`master`) and bare SemVer tag
+(`X.Y.Z`) release workflow automated through
 [`.github/workflows/deployment-smoke.yml`](.github/workflows/deployment-smoke.yml):
 
 1. Smoke checks (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`)
    verify the Compose stacks, proxy isolation, and `ini-deploy` lifecycle on
-   every pull request and pushes to `staging` or `master`.
-2. Pushing to `staging` publishes an immutable image to
-   `ghcr.io/nricaldi/ini` and automatically deploys it to `ini-staging` via
-   `/usr/local/sbin/ini-deploy`.
-3. Merging to `master` publishes or reuses the digest-pinned image and triggers
-   an approval-gated deployment to `ini-prod`.
-4. Manual redeploys or rollbacks can be triggered from **Actions -> Deployment
-   smoke test -> Run workflow** (`workflow_dispatch`).
+   every pull request and on pushes to `master`.
+2. Merging a pull request into `master` publishes (or reuses) an immutable
+   image in `ghcr.io/nricaldi/ini` and automatically deploys it to
+   `ini-staging` via `/usr/local/sbin/ini-deploy`.
+3. Publishing a GitHub Release (or pushing a bare SemVer tag `X.Y.Z` on a
+   commit reachable from `origin/master`) aliases the already-tested `tree_sha`
+   image in GHCR without rebuilding and triggers an approval-gated deployment
+   to `ini-prod`.
+4. Manual redeploys or rollbacks to either `staging` or `production` can be
+   triggered from `master` via **Actions -> Deployment smoke test -> Run
+   workflow** (`workflow_dispatch`).
 
 For Nanode bootstrap, `ini-deploy` installation, GitHub Environments/rulesets
 governance, and lead-preserving rollback runbooks, see

@@ -54,8 +54,10 @@ cd /srv/ini/proxy && docker compose --project-name ini-proxy --env-file /srv/ini
 Routine deployments run automatically from
 `.github/workflows/deployment-smoke.yml`, which publishes digest-pinned images
 to `ghcr.io/nricaldi/ini` and invokes `/usr/local/sbin/ini-deploy` over
-forced-command SSH (automatic on push to `staging`, approval-gated on push to
-`master`, and on-demand via `workflow_dispatch` for redeploys or rollbacks).
+forced-command SSH (automatic to `staging` on push to `master`, approval-gated
+to `production` on publishing a GitHub Release / bare SemVer tag `X.Y.Z` on
+`master`, and on-demand from `master` via `workflow_dispatch` for redeploys or
+rollbacks).
 
 For direct host execution (initial pre-DNS production bootstrap or break-glass
 rollback), invoke `/usr/local/sbin/ini-deploy` as root (substitute `staging`
@@ -499,8 +501,8 @@ Create two Environments under **Settings -> Environments**:
 
 | Setting | `staging` | `production` |
 | --- | --- | --- |
-| Deployment branches | Selected branches: `staging` | Selected branches: `master` |
-| Required reviewers | None (automatic deploy on push to `staging`) | Enabled (add repository owner/maintainers) |
+| Deployment branches and tags | Selected branches and tags: branch `master` | Selected branches and tags: branch `master` (for `workflow_dispatch`) and tag pattern `*.*.*` (for bare SemVer releases) |
+| Required reviewers | None (automatic deploy on push to `master`) | Enabled (add repository owner/maintainers) |
 | Prevent self-review | N/A | **Disabled** if you are the sole reviewer (otherwise you cannot approve your own deploys) |
 | `DEPLOY_SSH_KEY` | Contents of `ini-deploy-staging` private key | Contents of `ini-deploy-prod` private key |
 | `DEPLOY_HOST` | Nanode hostname or IP | Nanode hostname or IP |
@@ -518,17 +520,14 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
    - Block direct pushes, block force-pushes, and block branch deletions.
    - Require a pull request before merging.
    - Enforce **squash merge only** (disable merge commits and rebase merges in
-     repository settings or ruleset allowed merge methods) so every production
-     deployment corresponds to a single linear commit.
+     repository settings or ruleset allowed merge methods) so every staging
+     deployment and release commit on `master` corresponds to a single linear
+     commit.
    - Require status checks to pass before merging:
      - `compose-smoke`
      - `shared-proxy-smoke`
      - `image-deploy-smoke`
-2. **`staging` branch protection / ruleset**:
-   - Target: `refs/heads/staging`.
-   - Block force-pushes and branch deletions, and require the three smoke checks
-     (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`) to pass.
-3. **Bare SemVer tag ruleset**:
+2. **Bare SemVer tag ruleset**:
    - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
      the workflow's `on.push.tags` GitHub Actions tag filter pattern
      `[0-9]+.[0-9]+.[0-9]+`). Target **All tags** (recommended so no tag can be
@@ -537,15 +536,21 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
    - Block tag updates and deletions so published GHCR release aliases remain
      immutable.
 
+> **Retiring legacy `staging` branch**: Under the single-branch trunk workflow,
+> `master` auto-deploys to `staging` and bare SemVer tags/GitHub Releases deploy
+> to `production`. Once this workflow is active on `master`, the legacy
+> `staging` branch and its `Protect staging` GitHub ruleset can be safely
+> deleted.
+
 ### 4. Make `ghcr.io/nricaldi/ini` public on first publish
 
-On the first push to `staging` or `master`, `publish-image` creates the
+On the first push to `master`, `publish-image` creates the
 `ghcr.io/nricaldi/ini` package (private by default in GitHub Packages). Because
 `deploy-staging` starts automatically right after `publish-image`, an
 unauthenticated pull on the Nanode will fail with `unauthorized` until the
 package is made public. Choose either bootstrap order:
 
-- **Publish first (recommended)**: push to `staging` before adding the
+- **Publish first (recommended)**: push to `master` before adding the
   `staging` Environment secrets (or with `staging` temporarily requiring a
   reviewer), let `publish-image` create `ghcr.io/nricaldi/ini`, switch package
   visibility to **Public**, and then finish enabling automatic `staging`
@@ -568,10 +573,8 @@ To redeploy or roll back a previously published GHCR image without pushing a
 new commit:
 
 1. Open **Actions -> Deployment smoke test -> Run workflow**.
-2. Select the matching branch:
-   - `staging` branch when `environment = staging`
-   - `master` branch when `environment = production` (still pauses for
-     `production` Required Reviewers approval)
+2. Select branch `master` (used for both `staging` and `production`;
+   `production` dispatches still pause for Required Reviewers approval).
 3. Set `image_ref` to a bare GHCR tag (e.g. `2.0.1` or `sha-<40-hex>`) or an
    immutable digest (`ghcr.io/nricaldi/ini@sha256:<64-hex>`). The workflow
    resolves tags once against `ghcr.io/nricaldi/ini` and sends only the pinned
