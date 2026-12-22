@@ -411,3 +411,135 @@ no lead notification was missed:
 sudo /usr/local/sbin/ini-deploy prod -- \
   "<ROLLBACK_IMAGE_REF> <ROLLBACK_REVISION> rollback"
 ```
+
+## GitHub Actions governance & rollout checklist
+
+One-time operator setup required before automated staging deploys, manually
+approved production deploys, and `workflow_dispatch` rollbacks can run from
+`.github/workflows/deployment-smoke.yml`.
+
+### 1. Generate Ed25519 deploy keys and capture `known_hosts`
+
+Generate two **separate** passwordless Ed25519 keys (one per environment; never
+reuse the staging key for production):
+
+```sh
+umask 077
+ssh-keygen -t ed25519 -N "" -C "ini-deploy-staging" -f ./ini-deploy-staging
+ssh-keygen -t ed25519 -N "" -C "ini-deploy-prod"    -f ./ini-deploy-prod
+```
+
+Install the **public** keys into root-owned `/etc/ssh/authorized_keys/` on the
+Nanode (as configured in [Section 4 above](#4-root-owned-ssh-authorized_keys-and-sshd_configd)):
+
+```sh
+# On the Nanode (replace AAAA... with each generated .pub key):
+sudo tee /etc/ssh/authorized_keys/ini-deploy-staging >/dev/null <<'EOF'
+command="/usr/local/sbin/ini-deploy-staging",restrict ssh-ed25519 AAAA... ini-deploy-staging
+EOF
+sudo tee /etc/ssh/authorized_keys/ini-deploy-prod >/dev/null <<'EOF'
+command="/usr/local/sbin/ini-deploy-prod",restrict ssh-ed25519 AAAA... ini-deploy-prod
+EOF
+sudo chmod 0644 /etc/ssh/authorized_keys/ini-deploy-staging /etc/ssh/authorized_keys/ini-deploy-prod
+sudo chown root:root /etc/ssh/authorized_keys/ini-deploy-staging /etc/ssh/authorized_keys/ini-deploy-prod
+```
+
+Capture the host key for `DEPLOY_KNOWN_HOSTS` and verify its fingerprint
+against `/etc/ssh/ssh_host_ed25519_key.pub` on the Nanode before saving it as a
+secret (replace `<host>` and `<port>` as needed; omit `-p <port>` if using port `22`):
+
+```sh
+ssh-keyscan -p <port> -t ed25519 <host> > ./deploy_known_hosts
+ssh-keygen -lf ./deploy_known_hosts
+# Compare against the Nanode:
+# ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Delete the local private key files (`ini-deploy-staging`, `ini-deploy-prod`)
+after storing them in the GitHub Environment secrets below.
+
+### 2. Configure GitHub Environments (`staging` and `production`)
+
+Create two Environments under **Settings -> Environments**:
+
+| Setting | `staging` | `production` |
+| --- | --- | --- |
+| Deployment branches | Selected branches: `staging` | Selected branches: `master` |
+| Required reviewers | None (automatic deploy on push to `staging`) | Enabled (add repository owner/maintainers) |
+| Prevent self-review | N/A | **Disabled** if you are the sole reviewer (otherwise you cannot approve your own deploys) |
+| `DEPLOY_SSH_KEY` | Contents of `ini-deploy-staging` private key | Contents of `ini-deploy-prod` private key |
+| `DEPLOY_HOST` | Nanode hostname or IP | Nanode hostname or IP |
+| `DEPLOY_USER` | `ini-deploy-staging` | `ini-deploy-prod` |
+| `DEPLOY_KNOWN_HOSTS` | Verified `ssh-keyscan` output | Verified `ssh-keyscan` output |
+| `DEPLOY_PORT` *(optional)* | Custom SSH port (defaults to `22` if unset) | Custom SSH port (defaults to `22` if unset) |
+
+### 3. Configure repository rulesets & branch protection
+
+Configure the following rules under **Settings -> Rules -> Rulesets** (and
+**Settings -> General -> Pull Requests**):
+
+1. **`master` branch ruleset**:
+   - Target: `refs/heads/master`.
+   - Block direct pushes, block force-pushes, and block branch deletions.
+   - Require a pull request before merging.
+   - Enforce **squash merge only** (disable merge commits and rebase merges in
+     repository settings or ruleset allowed merge methods) so every production
+     deployment corresponds to a single linear commit.
+   - Require status checks to pass before merging:
+     - `compose-smoke`
+     - `preview-smoke`
+     - `shared-proxy-smoke`
+     - `image-deploy-smoke`
+2. **`staging` branch protection / ruleset**:
+   - Target: `refs/heads/staging`.
+   - Block force-pushes and branch deletions, and require the four smoke checks
+     (`compose-smoke`, `preview-smoke`, `shared-proxy-smoke`,
+     `image-deploy-smoke`) to pass.
+3. **Bare SemVer tag ruleset**:
+   - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
+     the workflow's `on.push.tags` GitHub Actions tag filter pattern
+     `[0-9]+.[0-9]+.[0-9]+`). Target **All tags** (recommended so no tag can be
+     rewritten) or use the `fnmatch` pattern `refs/tags/*.*.*` to cover bare
+     SemVer release tags (e.g. `2.0.1`).
+   - Block tag updates and deletions so published GHCR release aliases remain
+     immutable.
+
+### 4. Make `ghcr.io/nricaldi/ini` public on first publish
+
+On the first push to `staging` or `master`, `publish-image` creates the
+`ghcr.io/nricaldi/ini` package (private by default in GitHub Packages). Because
+`deploy-staging` starts automatically right after `publish-image`, an
+unauthenticated pull on the Nanode will fail with `unauthorized` until the
+package is made public. Choose either bootstrap order:
+
+- **Publish first (recommended)**: push to `staging` before adding the
+  `staging` Environment secrets (or with `staging` temporarily requiring a
+  reviewer), let `publish-image` create `ghcr.io/nricaldi/ini`, switch package
+  visibility to **Public**, and then finish enabling automatic `staging`
+  deploys.
+- **Rerun after visibility change**: if `deploy-staging` already ran and failed
+  pulling the private package, switch visibility to **Public** and rerun the
+  failed `deploy-staging` job (or dispatch it manually via `workflow_dispatch`).
+
+To change visibility:
+
+1. Open the `ini` package under **GitHub -> Packages -> Package settings**.
+2. Change package visibility to **Public** (the image contains only public
+   source/static assets and is scanned before push for forbidden secret/state
+   files). This lets `/usr/local/sbin/ini-deploy` pull immutable digests without
+   storing registry credentials on the Nanode.
+
+### 5. Manual rollback / redeploy via `workflow_dispatch`
+
+To redeploy or roll back a previously published GHCR image without pushing a
+new commit:
+
+1. Open **Actions -> Deployment smoke test -> Run workflow**.
+2. Select the matching branch:
+   - `staging` branch when `environment = staging`
+   - `master` branch when `environment = production` (still pauses for
+     `production` Required Reviewers approval)
+3. Set `image_ref` to a bare GHCR tag (e.g. `2.0.1` or `sha-<40-hex>`) or an
+   immutable digest (`ghcr.io/nricaldi/ini@sha256:<64-hex>`). The workflow
+   resolves tags once against `ghcr.io/nricaldi/ini` and sends only the pinned
+   digest to `/usr/local/sbin/ini-deploy`.

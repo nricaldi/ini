@@ -6,13 +6,26 @@ on:
     branches: [master, staging]
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        type: choice
+        required: true
+        options:
+          - staging
+          - production
+      image_ref:
+        description: GHCR tag (e.g. 2.0.0, sha-...) or full digest (ghcr.io/nricaldi/ini@sha256:...)
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   compose-smoke:
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -115,7 +128,7 @@ jobs:
           exit "$teardown_status"
 
   preview-smoke:
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -247,7 +260,7 @@ jobs:
           fi
 
   shared-proxy-smoke:
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -461,7 +474,7 @@ jobs:
           [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
 
   image-deploy-smoke:
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -1228,3 +1241,482 @@ jobs:
             echo "| \`status\` | \`${action_taken}\` |"
             echo "| Workflow run | ${run_url} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  resolve-image:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      target_env: ${{ steps.resolve.outputs.target_env }}
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve and validate GHCR image reference
+        id: resolve
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          IMAGE_REF_INPUT: ${{ inputs.image_ref }}
+          DISPATCH_REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          image_repo="ghcr.io/nricaldi/ini"
+
+          case "$TARGET_ENV" in
+            staging)
+              if [ "$DISPATCH_REF" != "refs/heads/staging" ]; then
+                echo "Staging dispatch must run from refs/heads/staging (got '${DISPATCH_REF}')." >&2
+                exit 1
+              fi
+              ;;
+            production)
+              if [ "$DISPATCH_REF" != "refs/heads/master" ]; then
+                echo "Production dispatch must run from refs/heads/master (got '${DISPATCH_REF}')." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unsupported target environment: '${TARGET_ENV}'." >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ "$IMAGE_REF_INPUT" == *$'\n'* || "$IMAGE_REF_INPUT" == *$'\r'* ]]; then
+            echo "Invalid image_ref: embedded newline rejected." >&2
+            exit 1
+          fi
+
+          inspect_ref=""
+          expected_digest=""
+          release_tag=""
+          if [[ "$IMAGE_REF_INPUT" =~ ^ghcr\.io/nricaldi/ini@(sha256:[0-9a-f]{64})$ ]]; then
+            expected_digest="${BASH_REMATCH[1]}"
+            inspect_ref="${image_repo}@${expected_digest}"
+          elif [[ "$IMAGE_REF_INPUT" =~ ^[0-9A-Za-z._-]{1,128}$ ]]; then
+            inspect_ref="${image_repo}:${IMAGE_REF_INPUT}"
+            if [[ "$IMAGE_REF_INPUT" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+              release_tag="$IMAGE_REF_INPUT"
+            fi
+          else
+            echo "Invalid image_ref '${IMAGE_REF_INPUT}': expected '${image_repo}@sha256:<64-hex>' or a safe tag matching ^[0-9A-Za-z._-]{1,128}$." >&2
+            exit 1
+          fi
+
+          resolved_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$inspect_ref" | tr -d '[:space:]')"
+          if [[ ! "$resolved_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected digest format from imagetools inspect for ${inspect_ref}: ${resolved_digest}" >&2
+            exit 1
+          fi
+          if [ -n "$expected_digest" ] && [ "$resolved_digest" != "$expected_digest" ]; then
+            echo "Digest mismatch for ${inspect_ref}: expected ${expected_digest}, got ${resolved_digest}." >&2
+            exit 1
+          fi
+
+          image_digest="${image_repo}@${resolved_digest}"
+
+          inspect_json="$(docker buildx imagetools inspect --format '{{json .}}' "$image_digest")"
+          oci_revision="$(printf '%s' "$inspect_json" | jq -r '[.. | objects | .Labels? // empty | .["org.opencontainers.image.revision"]? // empty | select(type == "string" and length > 0)] | first // ""')"
+
+          commit_sha=""
+          if [ -n "$oci_revision" ]; then
+            if [[ ! "$oci_revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid org.opencontainers.image.revision label on ${image_digest}: '${oci_revision}'." >&2
+              exit 1
+            fi
+            commit_sha="$oci_revision"
+          else
+            if [[ ! "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Unable to determine a valid 40-char commit SHA from OCI labels or GITHUB_SHA ('${DISPATCH_SHA}')." >&2
+              exit 1
+            fi
+            echo "Warning: org.opencontainers.image.revision label missing on ${image_digest}; falling back to verified GITHUB_SHA ${DISPATCH_SHA}." >&2
+            commit_sha="$DISPATCH_SHA"
+          fi
+
+          {
+            echo "target_env=${TARGET_ENV}"
+            echo "image_digest=${image_digest}"
+            echo "commit_sha=${commit_sha}"
+            echo "release_tag=${release_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### Resolved Dispatch Image"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| \`target_env\` | \`${TARGET_ENV}\` |"
+            echo "| \`image_ref\` | \`${IMAGE_REF_INPUT}\` |"
+            echo "| \`image_digest\` | \`${image_digest}\` |"
+            echo "| \`commit_sha\` | \`${commit_sha}\` |"
+            if [ -n "$release_tag" ]; then
+              echo "| \`release_tag\` | \`${release_tag}\` |"
+            fi
+            echo "| Workflow run | ${run_url} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  resolve-deployment:
+    needs: [publish-image, resolve-image]
+    if: always() && (needs.publish-image.result == 'success' || needs.resolve-image.result == 'success') && needs.publish-image.result != 'failure' && needs.resolve-image.result != 'failure' && needs.publish-image.result != 'cancelled' && needs.resolve-image.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      target_env: ${{ steps.resolve.outputs.target_env }}
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      source_event: ${{ steps.resolve.outputs.source_event }}
+
+    steps:
+      - name: Unify deployment metadata
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          PUBLISH_IMAGE_DIGEST: ${{ needs.publish-image.outputs.image_digest }}
+          PUBLISH_COMMIT_SHA: ${{ needs.publish-image.outputs.commit_sha }}
+          RESOLVE_TARGET_ENV: ${{ needs.resolve-image.outputs.target_env }}
+          RESOLVE_IMAGE_DIGEST: ${{ needs.resolve-image.outputs.image_digest }}
+          RESOLVE_COMMIT_SHA: ${{ needs.resolve-image.outputs.commit_sha }}
+          RESOLVE_RELEASE_TAG: ${{ needs.resolve-image.outputs.release_tag }}
+        run: |
+          target_env=""
+          image_digest=""
+          commit_sha=""
+          release_tag=""
+          source_event=""
+
+          case "$EVENT_NAME" in
+            push)
+              source_event="push"
+              case "$EVENT_REF" in
+                refs/heads/staging)
+                  target_env="staging"
+                  ;;
+                refs/heads/master)
+                  target_env="production"
+                  ;;
+                *)
+                  echo "Unsupported push ref for deployment: '${EVENT_REF}'." >&2
+                  exit 1
+                  ;;
+              esac
+              image_digest="$PUBLISH_IMAGE_DIGEST"
+              commit_sha="$PUBLISH_COMMIT_SHA"
+              release_tag=""
+              ;;
+            workflow_dispatch)
+              source_event="workflow_dispatch"
+              target_env="$RESOLVE_TARGET_ENV"
+              image_digest="$RESOLVE_IMAGE_DIGEST"
+              commit_sha="$RESOLVE_COMMIT_SHA"
+              release_tag="$RESOLVE_RELEASE_TAG"
+              ;;
+            *)
+              echo "Unsupported event for resolve-deployment: '${EVENT_NAME}'." >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ "$target_env" != "staging" && "$target_env" != "production" ]]; then
+            echo "Invalid target_env: '${target_env}'." >&2
+            exit 1
+          fi
+          if [[ ! "$image_digest" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image_digest: '${image_digest}'." >&2
+            exit 1
+          fi
+          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit_sha: '${commit_sha}'." >&2
+            exit 1
+          fi
+          if [ -n "$release_tag" ] && [[ ! "$release_tag" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+            echo "Invalid release_tag: '${release_tag}'." >&2
+            exit 1
+          fi
+
+          {
+            echo "target_env=${target_env}"
+            echo "image_digest=${image_digest}"
+            echo "commit_sha=${commit_sha}"
+            echo "release_tag=${release_tag}"
+            echo "source_event=${source_event}"
+          } >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    needs: [resolve-deployment]
+    if: needs.resolve-deployment.outputs.target_env == 'staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: staging
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Deploy to staging via SSH
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          IMAGE_DIGEST: ${{ needs.resolve-deployment.outputs.image_digest }}
+          COMMIT_SHA: ${{ needs.resolve-deployment.outputs.commit_sha }}
+          RELEASE_TAG: ${{ needs.resolve-deployment.outputs.release_tag }}
+          SOURCE_EVENT: ${{ needs.resolve-deployment.outputs.source_event }}
+        run: |
+          umask 077
+          for var in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
+            if [ -z "${!var:-}" ]; then
+              echo "Missing required staging environment secret: ${var}." >&2
+              exit 1
+            fi
+          done
+
+          if [[ "$DEPLOY_HOST" == -* || "$DEPLOY_HOST" =~ [[:space:]] ]]; then
+            echo "Invalid DEPLOY_HOST secret value." >&2
+            exit 1
+          fi
+          if [[ "$DEPLOY_USER" == -* || "$DEPLOY_USER" =~ [[:space:]] ]]; then
+            echo "Invalid DEPLOY_USER secret value." >&2
+            exit 1
+          fi
+
+          port="${DEPLOY_PORT:-22}"
+          if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
+            echo "Invalid DEPLOY_PORT secret value: '${port}'." >&2
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid IMAGE_DIGEST: '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
+          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid COMMIT_SHA: '${COMMIT_SHA}'." >&2
+            exit 1
+          fi
+
+          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}"
+          if [ -n "${RELEASE_TAG:-}" ]; then
+            if [[ ! "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+              echo "Invalid RELEASE_TAG: '${RELEASE_TAG}'." >&2
+              exit 1
+            fi
+            deploy_cmd="${deploy_cmd} ${RELEASE_TAG}"
+          fi
+
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/ini-ssh-staging.XXXXXX")"
+          echo "SSH_TMP_DIR=${ssh_dir}" >> "$GITHUB_ENV"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          chmod 600 "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/known_hosts"
+
+          if [ "$SOURCE_EVENT" = "push" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/staging \
+              | awk '$2 == "refs/heads/staging" {print $1}')"
+            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve current head of refs/heads/staging (got '${remote_head}')." >&2
+              exit 1
+            fi
+            if [ "$remote_head" != "$GITHUB_SHA" ]; then
+              echo "Aborting stale staging deploy: refs/heads/staging is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "Verified refs/heads/staging is still at ${GITHUB_SHA}."
+          fi
+
+          ssh -T \
+            -i "$ssh_dir/id_deploy" \
+            -p "$port" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            -- "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "$deploy_cmd"
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### Staging Deployment"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Environment | \`staging\` |"
+            echo "| \`image_digest\` | \`${IMAGE_DIGEST}\` |"
+            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
+            if [ -n "${RELEASE_TAG:-}" ]; then
+              echo "| \`release_tag\` | \`${RELEASE_TAG}\` |"
+            fi
+            echo "| Trigger | \`${SOURCE_EVENT}\` |"
+            echo "| Workflow run | ${run_url} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary SSH material
+        if: always()
+        run: |
+          if [ -n "${SSH_TMP_DIR:-}" ]; then
+            rm -rf -- "$SSH_TMP_DIR"
+          fi
+
+  deploy-prod:
+    needs: [resolve-deployment]
+    if: needs.resolve-deployment.outputs.target_env == 'production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Deploy to production via SSH
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          IMAGE_DIGEST: ${{ needs.resolve-deployment.outputs.image_digest }}
+          COMMIT_SHA: ${{ needs.resolve-deployment.outputs.commit_sha }}
+          RELEASE_TAG: ${{ needs.resolve-deployment.outputs.release_tag }}
+          SOURCE_EVENT: ${{ needs.resolve-deployment.outputs.source_event }}
+        run: |
+          umask 077
+          for var in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
+            if [ -z "${!var:-}" ]; then
+              echo "Missing required production environment secret: ${var}." >&2
+              exit 1
+            fi
+          done
+
+          if [[ "$DEPLOY_HOST" == -* || "$DEPLOY_HOST" =~ [[:space:]] ]]; then
+            echo "Invalid DEPLOY_HOST secret value." >&2
+            exit 1
+          fi
+          if [[ "$DEPLOY_USER" == -* || "$DEPLOY_USER" =~ [[:space:]] ]]; then
+            echo "Invalid DEPLOY_USER secret value." >&2
+            exit 1
+          fi
+
+          port="${DEPLOY_PORT:-22}"
+          if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
+            echo "Invalid DEPLOY_PORT secret value: '${port}'." >&2
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid IMAGE_DIGEST: '${IMAGE_DIGEST}'." >&2
+            exit 1
+          fi
+          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid COMMIT_SHA: '${COMMIT_SHA}'." >&2
+            exit 1
+          fi
+
+          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}"
+          if [ -n "${RELEASE_TAG:-}" ]; then
+            if [[ ! "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+              echo "Invalid RELEASE_TAG: '${RELEASE_TAG}'." >&2
+              exit 1
+            fi
+            deploy_cmd="${deploy_cmd} ${RELEASE_TAG}"
+          fi
+
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/ini-ssh-prod.XXXXXX")"
+          echo "SSH_TMP_DIR=${ssh_dir}" >> "$GITHUB_ENV"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          chmod 600 "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/known_hosts"
+
+          if [ "$SOURCE_EVENT" = "push" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
+              | awk '$2 == "refs/heads/master" {print $1}')"
+            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
+              exit 1
+            fi
+            if [ "$remote_head" != "$GITHUB_SHA" ]; then
+              echo "Aborting stale production deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+            echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
+          fi
+
+          ssh -T \
+            -i "$ssh_dir/id_deploy" \
+            -p "$port" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            -- "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "$deploy_cmd"
+
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### Production Deployment"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Environment | \`production\` |"
+            echo "| \`image_digest\` | \`${IMAGE_DIGEST}\` |"
+            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
+            if [ -n "${RELEASE_TAG:-}" ]; then
+              echo "| \`release_tag\` | \`${RELEASE_TAG}\` |"
+            fi
+            echo "| Trigger | \`${SOURCE_EVENT}\` |"
+            echo "| Workflow run | ${run_url} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary SSH material
+        if: always()
+        run: |
+          if [ -n "${SSH_TMP_DIR:-}" ]; then
+            rm -rf -- "$SSH_TMP_DIR"
+          fi
