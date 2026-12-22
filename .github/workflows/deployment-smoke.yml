@@ -1014,7 +1014,10 @@ jobs:
           pushed_digest=""
           for tag in "${tags[@]}"; do
             ref="${IMAGE_REPO}:${tag}"
-            push_out="$(docker push "$ref" 2>&1)"
+            if ! push_out="$(docker push "$ref" 2>&1)"; then
+              printf '%s\n' "$push_out" >&2
+              exit 1
+            fi
             printf '%s\n' "$push_out"
             tag_digest="$(printf '%s\n' "$push_out" | sed -nE 's/.*digest:[[:space:]]*(sha256:[0-9a-f]{64}).*/\1/p' | tail -n 1)"
             if [[ ! "$tag_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -1465,7 +1468,7 @@ jobs:
 
   deploy-staging:
     needs: [resolve-deployment]
-    if: needs.resolve-deployment.outputs.target_env == 'staging'
+    if: ${{ !cancelled() && needs.resolve-deployment.result == 'success' && needs.resolve-deployment.outputs.target_env == 'staging' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: staging
@@ -1594,7 +1597,7 @@ jobs:
 
   deploy-prod:
     needs: [resolve-deployment]
-    if: needs.resolve-deployment.outputs.target_env == 'production'
+    if: ${{ !cancelled() && needs.resolve-deployment.result == 'success' && needs.resolve-deployment.outputs.target_env == 'production' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: production
