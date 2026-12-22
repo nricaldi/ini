@@ -548,10 +548,10 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      pre-migration images.
 
 > **Retiring legacy `staging` branch**: Under the single-branch trunk workflow,
-> `master` auto-deploys to `staging` and bare SemVer tags/GitHub Releases deploy
-> to `production`. Once this workflow is active on `master`, the legacy
-> `staging` branch and its `Protect staging` GitHub ruleset can be safely
-> deleted.
+> `master` auto-deploys to `staging` and pushing a new bare SemVer tag triggers
+> an approval-gated production deployment. Once this workflow is active on
+> `master`, the legacy `staging` branch and its `Protect staging` GitHub
+> ruleset can be safely deleted.
 
 ### 4. Make `ghcr.io/nricaldi/ini` public on first publish
 
