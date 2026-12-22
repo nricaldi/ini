@@ -5,7 +5,6 @@ __pycache__/
 .vscode/
 db.sqlite3
 .env
-.env.preview
 .env.prod
 .env.staging
 .venv/
