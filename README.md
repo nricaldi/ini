@@ -55,8 +55,9 @@ For Nanode bootstrap, `ini-deploy` installation, GitHub Environments/rulesets
 governance, and lead-preserving rollback runbooks, see
 [`deploy/proxy/README.md`](deploy/proxy/README.md).
 
-To inspect running stacks from a workstation with an SSH alias (default
-`ini-nanode`, override with `NANODE_SSH=<alias>`):
+To inspect running stacks from a workstation using an admin SSH alias with
+`sudo` and Docker access (default `ini-nanode`, override with
+`NANODE_SSH=<alias>`; do not use the restricted `ini-deploy-*` accounts):
 
 ```sh
 make staging-status

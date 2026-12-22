@@ -232,10 +232,15 @@ jobs:
 
           # Start a local loopback registry so ini-deploy.sh deploys the built image by digest.
           docker run -d --name ini-shared-registry -p 127.0.0.1:5000:5000 registry:2
+          registry_ready=0
           for _ in {1..15}; do
-            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then break; fi
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then
+              registry_ready=1
+              break
+            fi
             sleep 1
           done
+          test "$registry_ready" -eq 1
 
           docker build -t 127.0.0.1:5000/nricaldi/ini:shared-smoke .
           docker push 127.0.0.1:5000/nricaldi/ini:shared-smoke
@@ -347,7 +352,7 @@ jobs:
             cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
             [ -n "$cids" ] && docker rm -f $cids || true
           done
-          docker rm -f ini-shared-registry || true
+          docker rm -fv ini-shared-registry || true
           if [ -f deploy/proxy/.env ]; then
             docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
               -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true

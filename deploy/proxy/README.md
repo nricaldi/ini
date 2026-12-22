@@ -58,11 +58,13 @@ forced-command SSH (automatic on push to `staging`, approval-gated on push to
 `master`, and on-demand via `workflow_dispatch` for redeploys or rollbacks).
 
 For direct host execution (initial pre-DNS production bootstrap or break-glass
-rollback), invoke `/usr/local/sbin/ini-deploy` as root:
+rollback), invoke `/usr/local/sbin/ini-deploy` as root (substitute `staging`
+for staging deploys, and optionally append a release tag such as `2.0.1` after
+the 40-character commit SHA):
 
 ```sh
-sudo /usr/local/sbin/ini-deploy <staging|prod> -- \
-  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> [release-tag]"
+sudo /usr/local/sbin/ini-deploy prod -- \
+  "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit>"
 ```
 
 `ini-deploy` serializes deploys across both environments with a host-wide lock
@@ -124,9 +126,20 @@ PY
 ```
 
    - Copy the printed `post-cutover-leads.<ts>.csv` and `db.rollback.<ts>.sqlite3`
-     files to your local workstation (`scp`), verify non-empty/row count locally,
-     and reconcile any leads not already delivered via Resend (legacy Django 3.0
-     has no `ContactSubmission` table).
+     files to your local workstation while keeping restricted `0600` permissions
+     on both hosts (because `sudo flock` writes them root-owned under `umask 077`,
+     stream them via `sudo cat` over an admin SSH account with passwordless
+     `sudo`—or `scp` as `root` if root SSH is enabled; do not pass `ssh -t`
+     when streaming binary files):
+
+```sh
+umask 077
+ssh <admin-host> "sudo cat /srv/ini/prod/backups/post-cutover-leads.<ts>.csv" > "post-cutover-leads.<ts>.csv"
+ssh <admin-host> "sudo cat /srv/ini/prod/backups/db.rollback.<ts>.sqlite3" > "db.rollback.<ts>.sqlite3"
+```
+
+     Verify non-empty/row count locally, and reconcile any leads not already
+     delivered via Resend (legacy Django 3.0 has no `ContactSubmission` table).
    - Start Apache on the old Linode and revert `iniservices.com` + `www.iniservices.com`
      `A`+`AAAA` records.
 4. **Same-host release rollback**:
