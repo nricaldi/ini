@@ -3,7 +3,7 @@ name: Deployment smoke test
 on:
   pull_request:
   push:
-    branches: [master, staging]
+    branches: [master]
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
@@ -732,7 +732,7 @@ jobs:
 
   publish-image:
     needs: [compose-smoke, shared-proxy-smoke, image-deploy-smoke]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -995,6 +995,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      image_digest: ${{ steps.alias.outputs.image_digest }}
+      commit_sha: ${{ steps.validate.outputs.commit_sha }}
+      release_tag: ${{ steps.validate.outputs.tag }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1012,7 +1016,7 @@ jobs:
           fi
 
           git rev-parse --verify refs/remotes/origin/master >/dev/null
-          if ! git merge-base --is-ancestor HEAD origin/master; then
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/master; then
             echo "Tagged commit ${GITHUB_SHA} (${tag}) is not reachable from origin/master." >&2
             exit 1
           fi
@@ -1035,6 +1039,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve tree manifest and alias SemVer tag
+        id: alias
         env:
           IMAGE_REPO: ${{ steps.validate.outputs.image_repo }}
           TAG: ${{ steps.validate.outputs.tag }}
@@ -1127,6 +1132,13 @@ jobs:
             exit 1
           fi
 
+          image_digest="${IMAGE_REPO}@${tree_digest}"
+          if [[ ! "$image_digest" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid resolved image_digest: '${image_digest}'." >&2
+            exit 1
+          fi
+          echo "image_digest=${image_digest}" >> "$GITHUB_OUTPUT"
+
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           {
             echo "### GHCR SemVer Tag Alias"
@@ -1134,7 +1146,7 @@ jobs:
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| \`tag\` | \`${tag_ref}\` |"
-            echo "| \`image_digest\` | \`${IMAGE_REPO}@${tree_digest}\` |"
+            echo "| \`image_digest\` | \`${image_digest}\` |"
             echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
             echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
             echo "| \`status\` | \`${action_taken}\` |"
@@ -1178,15 +1190,9 @@ jobs:
           image_repo="ghcr.io/nricaldi/ini"
 
           case "$TARGET_ENV" in
-            staging)
-              if [ "$DISPATCH_REF" != "refs/heads/staging" ]; then
-                echo "Staging dispatch must run from refs/heads/staging (got '${DISPATCH_REF}')." >&2
-                exit 1
-              fi
-              ;;
-            production)
+            staging|production)
               if [ "$DISPATCH_REF" != "refs/heads/master" ]; then
-                echo "Production dispatch must run from refs/heads/master (got '${DISPATCH_REF}')." >&2
+                echo "Manual ${TARGET_ENV} dispatch must run from refs/heads/master (got '${DISPATCH_REF}')." >&2
                 exit 1
               fi
               ;;
@@ -1272,8 +1278,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   resolve-deployment:
-    needs: [publish-image, resolve-image]
-    if: always() && (needs.publish-image.result == 'success' || needs.resolve-image.result == 'success') && needs.publish-image.result != 'failure' && needs.resolve-image.result != 'failure' && needs.publish-image.result != 'cancelled' && needs.resolve-image.result != 'cancelled'
+    needs: [publish-image, alias-version, resolve-image]
+    if: >-
+      always() && !cancelled() &&
+      (needs.publish-image.result == 'success' || needs.alias-version.result == 'success' || needs.resolve-image.result == 'success') &&
+      needs.publish-image.result != 'failure' && needs.alias-version.result != 'failure' && needs.resolve-image.result != 'failure' &&
+      needs.publish-image.result != 'cancelled' && needs.alias-version.result != 'cancelled' && needs.resolve-image.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     defaults:
@@ -1294,6 +1304,9 @@ jobs:
           EVENT_REF: ${{ github.ref }}
           PUBLISH_IMAGE_DIGEST: ${{ needs.publish-image.outputs.image_digest }}
           PUBLISH_COMMIT_SHA: ${{ needs.publish-image.outputs.commit_sha }}
+          ALIAS_IMAGE_DIGEST: ${{ needs.alias-version.outputs.image_digest }}
+          ALIAS_COMMIT_SHA: ${{ needs.alias-version.outputs.commit_sha }}
+          ALIAS_RELEASE_TAG: ${{ needs.alias-version.outputs.release_tag }}
           RESOLVE_TARGET_ENV: ${{ needs.resolve-image.outputs.target_env }}
           RESOLVE_IMAGE_DIGEST: ${{ needs.resolve-image.outputs.image_digest }}
           RESOLVE_COMMIT_SHA: ${{ needs.resolve-image.outputs.commit_sha }}
@@ -1307,22 +1320,26 @@ jobs:
 
           case "$EVENT_NAME" in
             push)
-              source_event="push"
               case "$EVENT_REF" in
-                refs/heads/staging)
-                  target_env="staging"
-                  ;;
                 refs/heads/master)
+                  source_event="push"
+                  target_env="staging"
+                  image_digest="$PUBLISH_IMAGE_DIGEST"
+                  commit_sha="$PUBLISH_COMMIT_SHA"
+                  release_tag=""
+                  ;;
+                refs/tags/*)
+                  source_event="tag"
                   target_env="production"
+                  image_digest="$ALIAS_IMAGE_DIGEST"
+                  commit_sha="$ALIAS_COMMIT_SHA"
+                  release_tag="$ALIAS_RELEASE_TAG"
                   ;;
                 *)
                   echo "Unsupported push ref for deployment: '${EVENT_REF}'." >&2
                   exit 1
                   ;;
               esac
-              image_digest="$PUBLISH_IMAGE_DIGEST"
-              commit_sha="$PUBLISH_COMMIT_SHA"
-              release_tag=""
               ;;
             workflow_dispatch)
               source_event="workflow_dispatch"
@@ -1347,6 +1364,10 @@ jobs:
           fi
           if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid commit_sha: '${commit_sha}'." >&2
+            exit 1
+          fi
+          if [ "$source_event" = "tag" ] && [ -z "$release_tag" ]; then
+            echo "Missing release_tag for tag-triggered deployment." >&2
             exit 1
           fi
           if [ -n "$release_tag" ] && [[ ! "$release_tag" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
@@ -1442,17 +1463,17 @@ jobs:
           if [ "$SOURCE_EVENT" = "push" ]; then
             auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
             remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/staging \
-              | awk '$2 == "refs/heads/staging" {print $1}')"
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
+              | awk '$2 == "refs/heads/master" {print $1}')"
             if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Failed to resolve current head of refs/heads/staging (got '${remote_head}')." >&2
+              echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
               exit 1
             fi
             if [ "$remote_head" != "$GITHUB_SHA" ]; then
-              echo "Aborting stale staging deploy: refs/heads/staging is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+              echo "Aborting stale staging deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
               exit 1
             fi
-            echo "Verified refs/heads/staging is still at ${GITHUB_SHA}."
+            echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
           fi
 
           ssh -T \
@@ -1568,20 +1589,25 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           chmod 600 "$ssh_dir/known_hosts"
 
-          if [ "$SOURCE_EVENT" = "push" ]; then
+          if [ "$SOURCE_EVENT" = "tag" ]; then
+            if [ -z "${RELEASE_TAG:-}" ]; then
+              echo "Missing RELEASE_TAG for tag-triggered production deploy." >&2
+              exit 1
+            fi
+            tag_ref="refs/tags/${RELEASE_TAG}"
             auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
-            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
-              | awk '$2 == "refs/heads/master" {print $1}')"
-            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
+            remote_refs="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$tag_ref" "${tag_ref}^{}")"
+            remote_sha="$(printf '%s\n' "$remote_refs" | awk -v ref="$tag_ref" '$2 == ref "^{}" {peeled=$1} $2 == ref {direct=$1} END {print (peeled != "" ? peeled : direct)}')"
+            if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve current target of ${tag_ref} (got '${remote_sha}')." >&2
               exit 1
             fi
-            if [ "$remote_head" != "$GITHUB_SHA" ]; then
-              echo "Aborting stale production deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
+            if [ "$remote_sha" != "$COMMIT_SHA" ]; then
+              echo "Aborting production deploy: ${tag_ref} now points to ${remote_sha}, expected ${COMMIT_SHA}." >&2
               exit 1
             fi
-            echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
+            echo "Verified ${tag_ref} still points to ${COMMIT_SHA}."
           fi
 
           ssh -T \
