@@ -323,14 +323,21 @@ jobs:
             --data 'name=Lead+6&email=lead6%40example.test&message=Rate+limit+trigger' \
             -o /dev/null -w '%{http_code}' https://www.prod.localhost/send_mail)" = 429
 
-          # Staging auth, noindex, static, and isolated contact submission.
-          for route in / /gallery /admin/ /static/style/index.css /send_mail; do
+          # Staging auth, noindex, gallery/admin/static routes, and isolated contact submission.
+          for route in / /gallery /admin/ /static/style/index.css /static/img/gallery/01-powerwash-exterior.webp /send_mail; do
             test "$(curl_proxy -sS --cacert "$ca_cert" -D "$hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost$route")" = 401
             grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
           done
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/ -o "$body"
           grep -Fq '<title>INI Services</title>' "$body"
           grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/gallery -o "$body"
+          grep -Fq '<title>INI Gallery</title>' "$body"
+          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/static/img/gallery/01-powerwash-exterior.webp -o "$body"
+          cmp ini_app/static/img/gallery/01-powerwash-exterior.webp "$body"
+          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" 'https://staging.localhost/admin/login/?next=/admin/' -o "$body"
+          grep -Fq 'id="id_username"' "$body"
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/static/style/index.css -o "$body"
           cmp ini_app/static/style/index.css "$body"
           staging_cookies="$RUNNER_TEMP/staging-cookies"

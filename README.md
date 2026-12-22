@@ -42,7 +42,7 @@ Deployments are automated through
 
 1. Smoke checks (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`)
    verify the Compose stacks, proxy isolation, and `ini-deploy` lifecycle on
-   every pull request and branch push.
+   every pull request and pushes to `staging` or `master`.
 2. Pushing to `staging` publishes an immutable image to
    `ghcr.io/nricaldi/ini` and automatically deploys it to `ini-staging` via
    `/usr/local/sbin/ini-deploy`.

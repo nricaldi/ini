@@ -135,7 +135,7 @@ PY
 ```sh
 umask 077
 ts="20260101T000000Z" # replace with the timestamp printed above
-out_dir="$(mktemp -d "./ini-rollback.${ts}.XXXXXX")"
+out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ini-rollback.${ts}.XXXXXX")" || exit 1
 ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/post-cutover-leads.${ts}.csv" > "${out_dir}/post-cutover-leads.${ts}.csv"
 ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/db.rollback.${ts}.sqlite3" > "${out_dir}/db.rollback.${ts}.sqlite3"
 ```
