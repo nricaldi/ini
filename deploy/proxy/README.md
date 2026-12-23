@@ -18,10 +18,13 @@ for legacy SQLite/media discovery and Resend domain setup.
 - `/srv/ini/compose/`: root-owned (`0755`, files `0644`) host-managed Compose
   files (`compose.yaml`, `compose.prod.yaml`, `compose.staging.yaml`) used by
   `/usr/local/sbin/ini-deploy`.
-- Production serves `https://www.iniservices.com` and permanently redirects
+- Production serves `https://www.iniservices.com` with `DJANGO_ALLOW_INDEXING=1`
+  (public `/robots.txt` and `/sitemap.xml`) and permanently redirects
   `https://iniservices.com` -> `https://www.iniservices.com{uri}` (matching
   live). Staging enforces `basic_auth` (`header_up -Authorization`),
-  `X-Robots-Tag: noindex, nofollow`, and `DJANGO_DISABLE_CONTACT_EMAIL=1`.
+  `X-Robots-Tag: noindex, nofollow`, `DJANGO_DISABLE_CONTACT_EMAIL=1`, and
+  `DJANGO_ALLOW_INDEXING=0` (`/robots.txt` disallows all and `/sitemap.xml`
+  returns `404`).
 
 ## Bootstrap on the 1 GB Nanode
 
@@ -190,7 +193,10 @@ sudo useradd --system --create-home --shell /bin/sh ini-deploy-prod
 
 ### 2. Root-owned scripts, wrappers, and host-managed Compose files
 
-Install `deploy/ini-deploy.sh` and host-managed Compose files as `root:root`:
+Install `deploy/ini-deploy.sh` and host-managed Compose files as `root:root`
+(re-run these `install` commands whenever `compose*.yaml` or `deploy/ini-deploy.sh`
+changes in the repo—for example, before deploying releases that add Compose
+environment wiring such as `DJANGO_ALLOW_INDEXING`):
 
 ```sh
 sudo install -d -m 0755 -o root -g root /srv/ini/compose

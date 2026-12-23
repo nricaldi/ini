@@ -21,10 +21,13 @@ from django.conf.urls.static import static
 
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('', views.index),
+    path('', views.index, name='home'),
     path('create_review', views.create_review),
     path('send_mail', views.send_mail),
-    path('gallery', views.gallery)
+    path('gallery', views.gallery, name='gallery'),
+    path('gallery/', views.gallery_redirect, name='gallery_redirect'),
+    path('robots.txt', views.robots_txt, name='robots_txt'),
+    path('sitemap.xml', views.sitemap_xml, name='sitemap'),
 ]
 
 if settings.DEBUG: 

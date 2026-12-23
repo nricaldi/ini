@@ -35,7 +35,10 @@ Both [staging](https://staging.iniservices.com/) (`ini-staging`) and production
 ([www.iniservices.com](https://www.iniservices.com/), `ini-prod`) run as isolated
 Docker Compose stacks behind a shared Caddy proxy (`ini-proxy`) on the Ubuntu
 24.04 Nanode. Staging is protected by HTTP Basic Auth and `X-Robots-Tag:
-noindex, nofollow`, uses its own SQLite database, and disables contact emails.
+noindex, nofollow`, uses its own SQLite database, disables contact emails, and
+pins `DJANGO_ALLOW_INDEXING=0` so `/sitemap.xml` returns `404` and `/robots.txt`
+disallows crawling. Production enables `DJANGO_ALLOW_INDEXING=1` to publish
+`/robots.txt` and `/sitemap.xml`.
 
 Deployments follow a single-branch trunk (`master`) and bare SemVer tag
 (`X.Y.Z`) release workflow automated through
@@ -92,6 +95,10 @@ the checkout's `.env`:
 - `APP_PORT` — loopback port for the proxy, default `8000`.
 - `DJANGO_DEBUG=0`, `DJANGO_ALLOWED_HOSTS` (comma-separated public hostnames),
   and a fresh, private `DJANGO_SECRET_KEY`.
+- `DJANGO_ALLOW_INDEXING` — set to `1` only in production to publish
+  `/sitemap.xml` and the public `/robots.txt` allowlist. Defaults to `0`
+  (disallows crawling in `/robots.txt` and returns `404` for `/sitemap.xml`),
+  which is safe for local development and staging.
 - `DJANGO_CONTACT_RECIPIENT_EMAIL` — destination inbox for contact leads.
 - `DJANGO_DEFAULT_FROM_EMAIL` and `RESEND_API_KEY` for Resend over HTTPS.
   Follow the setup below before enabling notifications.
@@ -149,6 +156,27 @@ The `/gallery` page serves nine optimized WebP assets committed under
 It has no runtime S3, database, or Django Admin upload dependency. The legacy
 `ini_app.Image` model and existing migrations are retained so legacy database
 rows and migration history stay intact; destructive table removal is deferred.
+
+## Technical SEO & crawlability
+
+- **Canonical URLs & routes**: `/` (`home`) and `/gallery` (`gallery`) emit a
+  single absolute `<link rel="canonical">` anchored to the fixed origin
+  `https://www.iniservices.com` and reversed route paths, ignoring request host,
+  query parameters, and fragments. `/gallery/` permanently redirects (`301`) to
+  `/gallery` while preserving any query string.
+- **`/robots.txt` & `/sitemap.xml`**: Controlled by `DJANGO_ALLOW_INDEXING`
+  (default `0`, safe for local and staging).
+  - When `DJANGO_ALLOW_INDEXING=1` (wired in `compose.prod.yaml` and
+    `.env.prod.example`), `/robots.txt` allows public pages and static assets,
+    disallows `/admin/`, and references `https://www.iniservices.com/sitemap.xml`;
+    `/sitemap.xml` serves valid XML containing only `https://www.iniservices.com/`
+    and `https://www.iniservices.com/gallery`.
+  - When `DJANGO_ALLOW_INDEXING=0` (default and pinned in `compose.staging.yaml`),
+    `/robots.txt` serves `User-agent: *` / `Disallow: /` without a `Sitemap:`
+    directive, and `/sitemap.xml` returns `404`.
+  - Existing Caddy protections (staging HTTP Basic Auth,
+    `X-Robots-Tag: noindex, nofollow`, HTTPS upgrades, and apex-to-`www`
+    redirects) remain unchanged.
 
 ## Contact form reliability & operations
 

@@ -13,7 +13,7 @@
                 <li><a href="#">Home</a></li>
                 <li><a href="#about">About</a></li>
                 <li><a href="#services">Services</a></li>
-                <li><a href="/gallery">Gallery</a></li>
+                <li><a href="{% url 'gallery' %}">Gallery</a></li>
                 <li><a href="#contact">Contact</a></li>
 {% endblock %}
 
@@ -363,7 +363,7 @@
     <footer>
         <div class="footer-container">
             <p>&copy; 2020 INI Services All rights reserved</p>
-            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="/gallery">Gallery</a> | <a href="#contact">Contact</a></p>
+            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="{% url 'gallery' %}">Gallery</a> | <a href="#contact">Contact</a></p>
         </div>
     </footer>
 {% endblock %}

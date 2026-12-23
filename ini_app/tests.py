@@ -2,6 +2,8 @@ import json
 import logging
 from pathlib import Path
 from unittest.mock import patch
+from urllib.robotparser import RobotFileParser
+import xml.etree.ElementTree as ET
 
 from django.conf import settings
 from django.contrib import admin
@@ -11,6 +13,7 @@ from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
+from django.urls import reverse
 from requests import Response, Timeout
 
 from .gallery import GALLERY_IMAGES
@@ -557,3 +560,80 @@ class SiteFlowsTests(TestCase):
         self.assertIn('stage=delivery', joined_logs)
         for private in ('test-only-key', 'private provider response', 'visitor2@example.test', 'Customer Two'):
             self.assertNotIn(private, joined_logs)
+
+
+@override_settings(
+    ALLOWED_HOSTS=['testserver', 'staging.iniservices.com', 'iniservices.com'],
+    SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+)
+class TechnicalSeoTests(TestCase):
+    def setUp(self):
+        self.client = Client(HTTP_HOST='testserver', HTTP_X_FORWARDED_PROTO='https')
+
+    def test_named_routes_and_canonicals_ignore_host_scheme_and_query(self):
+        self.assertEqual(reverse('home'), '/')
+        self.assertEqual(reverse('gallery'), '/gallery')
+
+        for path, expected in (
+            ('/?utm_source=google&ref=ad', 'https://www.iniservices.com/'),
+            ('/gallery?utm_source=google&page=2', 'https://www.iniservices.com/gallery'),
+        ):
+            response = self.client.get(
+                path, HTTP_HOST='staging.iniservices.com', HTTP_X_FORWARDED_PROTO='http',
+            )
+            self.assertEqual(response.status_code, 200)
+            html = response.content.decode('utf-8')
+            self.assertEqual(html.count('rel="canonical"'), 1)
+            self.assertIn(f'<link rel="canonical" href="{expected}">', html)
+
+    def test_gallery_trailing_slash_redirects_permanently_preserving_query(self):
+        for source, expected in (
+            ('/gallery/', '/gallery'),
+            ('/gallery/?', '/gallery'),
+            ('/gallery/?utm_source=google&tag=a&tag=b', '/gallery?utm_source=google&tag=a&tag=b'),
+        ):
+            response = self.client.get(source)
+            self.assertEqual(response.status_code, 301)
+            self.assertEqual(response['Location'], expected)
+
+    @override_settings(ALLOW_INDEXING=False)
+    def test_robots_and_sitemap_disabled_when_indexing_off(self):
+        with self.assertNumQueries(0):
+            robots = self.client.get('/robots.txt', HTTP_HOST='staging.iniservices.com')
+        self.assertEqual(robots.status_code, 200)
+        self.assertEqual(robots['Content-Type'], 'text/plain; charset=utf-8')
+        self.assertEqual(robots.content.decode('utf-8'), 'User-agent: *\nDisallow: /\n')
+
+        with self.assertNumQueries(0):
+            sitemap = self.client.get('/sitemap.xml', HTTP_HOST='staging.iniservices.com')
+        self.assertEqual(sitemap.status_code, 404)
+        self.assertNotIn(b'<urlset', sitemap.content)
+
+    @override_settings(ALLOW_INDEXING=True)
+    def test_robots_and_sitemap_in_production(self):
+        with self.assertNumQueries(0):
+            robots = self.client.get('/robots.txt', HTTP_HOST='iniservices.com')
+        self.assertEqual(robots.status_code, 200)
+        self.assertEqual(robots['Content-Type'], 'text/plain; charset=utf-8')
+        body = robots.content.decode('utf-8')
+        self.assertEqual(
+            body,
+            'User-agent: *\nDisallow: /admin/\nAllow: /\nSitemap: https://www.iniservices.com/sitemap.xml\n',
+        )
+        rp = RobotFileParser()
+        rp.parse(body.splitlines())
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/'))
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/gallery'))
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/static/style/index.css'))
+        self.assertFalse(rp.can_fetch('*', 'https://www.iniservices.com/admin/'))
+        self.assertEqual(rp.site_maps(), ['https://www.iniservices.com/sitemap.xml'])
+
+        with self.assertNumQueries(0):
+            sitemap = self.client.get('/sitemap.xml?ref=ignored', HTTP_HOST='staging.iniservices.com')
+        self.assertEqual(sitemap.status_code, 200)
+        self.assertEqual(sitemap['Content-Type'], 'application/xml; charset=utf-8')
+        ns = '{http://www.sitemaps.org/schemas/sitemap/0.9}'
+        root = ET.fromstring(sitemap.content)
+        self.assertEqual(root.tag, f'{ns}urlset')
+        locs = [elem.findtext(f'{ns}loc') for elem in root]
+        self.assertEqual(locs, ['https://www.iniservices.com/', 'https://www.iniservices.com/gallery'])

@@ -8,6 +8,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
 DISABLE_CONTACT_EMAIL = os.environ.get("DJANGO_DISABLE_CONTACT_EMAIL") == "1"
+ALLOW_INDEXING = os.environ.get("DJANGO_ALLOW_INDEXING") == "1"
+CANONICAL_ORIGIN = "https://www.iniservices.com"
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY")
 if not SECRET_KEY:
     if not DEBUG:
