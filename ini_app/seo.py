@@ -11,7 +11,6 @@ from django.utils.safestring import SafeString, mark_safe
 SITEMAP_ROUTE_NAMES = ("home", "gallery")
 
 BUSINESS_NAME = "INI Services"
-BUSINESS_PHONE_DISPLAY = "(703) 582-9734"
 BUSINESS_PHONE_E164 = "+17035829734"
 BUSINESS_EMAIL = "ini1services@gmail.com"
 BUSINESS_CITY = "Gainesville"
