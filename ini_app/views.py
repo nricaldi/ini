@@ -1,8 +1,14 @@
 from django.conf import settings
+from django.http import (
+    HttpResponse,
+    HttpResponseNotFound,
+    HttpResponsePermanentRedirect,
+    JsonResponse,
+)
 from django.shortcuts import render
-from django.http import HttpResponse, JsonResponse
+from django.urls import reverse
 from django.views.decorators.csrf import csrf_protect
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_POST, require_safe
 from .contact import (
     is_contact_rate_limited,
     log_contact_error,
@@ -11,6 +17,7 @@ from .contact import (
 from .forms import ContactForm
 from .gallery import GALLERY_IMAGES
 from .models import ContactSubmission, Testimonial
+from .seo import canonical_url_for, render_robots_txt, render_sitemap_xml
 
 # Create your views here.
 def index(request): 
@@ -29,6 +36,7 @@ def index(request):
     context = {
         "last_three": last_three,
         "contact_email_disabled": settings.DISABLE_CONTACT_EMAIL,
+        "canonical_url": canonical_url_for("home"),
     }
 
     return render(request, "index.html", context)
@@ -81,6 +89,28 @@ def send_mail(request):
 def gallery(request):
     context = {
         "all_images": GALLERY_IMAGES,
+        "canonical_url": canonical_url_for("gallery"),
     }
 
     return render(request, "gallery.html", context)
+
+
+@require_safe
+def gallery_redirect(request):
+    target = reverse("gallery")
+    query_string = request.META.get("QUERY_STRING", "")
+    if query_string:
+        target = f"{target}?{query_string}"
+    return HttpResponsePermanentRedirect(target)
+
+
+@require_safe
+def robots_txt(request):
+    return HttpResponse(render_robots_txt(), content_type="text/plain; charset=utf-8")
+
+
+@require_safe
+def sitemap_xml(request):
+    if not settings.ALLOW_INDEXING:
+        return HttpResponseNotFound("Not Found\n", content_type="text/plain; charset=utf-8")
+    return HttpResponse(render_sitemap_xml(), content_type="application/xml; charset=utf-8")

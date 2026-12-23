@@ -1,7 +1,11 @@
+from html.parser import HTMLParser
 import json
 import logging
+import os
 from pathlib import Path
 from unittest.mock import patch
+from urllib.robotparser import RobotFileParser
+import xml.etree.ElementTree as ET
 
 from django.conf import settings
 from django.contrib import admin
@@ -11,10 +15,40 @@ from django.core import mail
 from django.core.cache import cache
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
+from django.urls import reverse
 from requests import Response, Timeout
 
 from .gallery import GALLERY_IMAGES
 from .models import ContactSubmission, Image, Testimonial
+
+
+class CanonicalLinkParser(HTMLParser):
+    """Collect <link rel="canonical" href="..."> values from HTML <head>."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_head = False
+        self.head_canonicals = []
+        self.all_canonicals = []
+
+    def handle_starttag(self, tag, attrs):
+        tag_lower = tag.lower()
+        if tag_lower == 'head':
+            self.in_head = True
+            return
+        if tag_lower != 'link':
+            return
+        attr_map = {k.lower(): v for k, v in attrs}
+        rel_tokens = (attr_map.get('rel') or '').lower().split()
+        if 'canonical' in rel_tokens:
+            href = attr_map.get('href')
+            self.all_canonicals.append(href)
+            if self.in_head:
+                self.head_canonicals.append(href)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == 'head':
+            self.in_head = False
 
 
 @override_settings(
@@ -557,3 +591,207 @@ class SiteFlowsTests(TestCase):
         self.assertIn('stage=delivery', joined_logs)
         for private in ('test-only-key', 'private provider response', 'visitor2@example.test', 'Customer Two'):
             self.assertNotIn(private, joined_logs)
+
+
+@override_settings(
+    ALLOWED_HOSTS=['testserver', 'staging.iniservices.com', 'iniservices.com', 'localhost'],
+    SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+    CSRF_COOKIE_SECURE=True,
+    SESSION_COOKIE_SECURE=True,
+)
+class TechnicalSeoTests(TestCase):
+    def setUp(self):
+        self.client = Client(
+            enforce_csrf_checks=True,
+            HTTP_HOST='testserver',
+            HTTP_X_FORWARDED_PROTO='https',
+        )
+
+    def _extract_canonicals(self, response):
+        parser = CanonicalLinkParser()
+        parser.feed(response.content.decode('utf-8'))
+        parser.close()
+        return parser.head_canonicals, parser.all_canonicals
+
+    def test_named_routes_preserve_paths(self):
+        self.assertEqual(reverse('home'), '/')
+        self.assertEqual(reverse('gallery'), '/gallery')
+        self.assertEqual(reverse('gallery_redirect'), '/gallery/')
+        self.assertEqual(reverse('robots_txt'), '/robots.txt')
+        self.assertEqual(reverse('sitemap'), '/sitemap.xml')
+
+    def test_seo_defaults_are_safe_when_env_not_enabled(self):
+        self.assertEqual(settings.CANONICAL_ORIGIN, 'https://www.iniservices.com')
+        if os.environ.get('DJANGO_ALLOW_INDEXING') != '1':
+            self.assertFalse(settings.ALLOW_INDEXING)
+
+    def test_canonical_urls_use_fixed_origin_and_ignore_host_scheme_and_query(self):
+        cases = [
+            ('/', 'https://www.iniservices.com/'),
+            ('/?utm_source=google&ref=ad&tag=1&tag=2', 'https://www.iniservices.com/'),
+            ('/gallery', 'https://www.iniservices.com/gallery'),
+            ('/gallery?utm_source=google&page=2&q=tile%20work', 'https://www.iniservices.com/gallery'),
+        ]
+        hosts_and_protos = [
+            ('testserver', 'https'),
+            ('staging.iniservices.com', 'https'),
+            ('iniservices.com', 'http'),
+            ('localhost', 'http'),
+        ]
+        for host, proto in hosts_and_protos:
+            for path, expected_canonical in cases:
+                with self.subTest(host=host, proto=proto, path=path):
+                    response = self.client.get(
+                        path,
+                        HTTP_HOST=host,
+                        HTTP_X_FORWARDED_PROTO=proto,
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    head_canonicals, all_canonicals = self._extract_canonicals(response)
+                    self.assertEqual(head_canonicals, [expected_canonical])
+                    self.assertEqual(all_canonicals, [expected_canonical])
+
+    def test_gallery_trailing_slash_redirects_permanently_preserving_query(self):
+        no_query = self.client.get('/gallery/')
+        self.assertEqual(no_query.status_code, 301)
+        self.assertEqual(no_query['Location'], '/gallery')
+
+        head_resp = self.client.head('/gallery/')
+        self.assertEqual(head_resp.status_code, 301)
+        self.assertEqual(head_resp['Location'], '/gallery')
+
+        with_query = self.client.get('/gallery/?utm_source=google&tag=a&tag=b&q=hello%20world')
+        self.assertEqual(with_query.status_code, 301)
+        self.assertEqual(
+            with_query['Location'],
+            '/gallery?utm_source=google&tag=a&tag=b&q=hello%20world',
+        )
+
+        empty_query = self.client.get('/gallery/?')
+        self.assertEqual(empty_query.status_code, 301)
+        self.assertEqual(empty_query['Location'], '/gallery')
+
+        # Non-safe method rejected after CSRF check
+        self.client.get('/')
+        csrf_token = self.client.cookies[settings.CSRF_COOKIE_NAME].value
+        post_resp = self.client.post(
+            '/gallery/',
+            {'csrfmiddlewaretoken': csrf_token},
+            HTTP_ORIGIN='https://testserver',
+        )
+        self.assertEqual(post_resp.status_code, 405)
+
+    @override_settings(ALLOW_INDEXING=False)
+    def test_robots_and_sitemap_are_safe_when_indexing_disabled(self):
+        with self.assertNumQueries(0):
+            robots = self.client.get('/robots.txt', HTTP_HOST='staging.iniservices.com')
+        self.assertEqual(robots.status_code, 200)
+        self.assertEqual(robots['Content-Type'], 'text/plain; charset=utf-8')
+        body = robots.content.decode('utf-8')
+        self.assertEqual(body, 'User-agent: *\nDisallow: /\n')
+        self.assertNotIn('Allow:', body)
+        self.assertNotIn('Sitemap:', body)
+
+        rp = RobotFileParser()
+        rp.parse(body.splitlines())
+        self.assertFalse(rp.can_fetch('*', 'https://staging.iniservices.com/'))
+        self.assertFalse(rp.can_fetch('*', 'https://staging.iniservices.com/gallery'))
+        self.assertIsNone(rp.site_maps())
+
+        head_robots = self.client.head('/robots.txt')
+        self.assertEqual(head_robots.status_code, 200)
+        self.assertEqual(head_robots['Content-Type'], 'text/plain; charset=utf-8')
+
+        with self.assertNumQueries(0):
+            sitemap = self.client.get('/sitemap.xml', HTTP_HOST='staging.iniservices.com')
+        self.assertEqual(sitemap.status_code, 404)
+        self.assertNotIn(b'<urlset', sitemap.content)
+        self.assertNotIn(b'iniservices.com', sitemap.content)
+
+        head_sitemap = self.client.head('/sitemap.xml')
+        self.assertEqual(head_sitemap.status_code, 404)
+
+    @override_settings(ALLOW_INDEXING=True)
+    def test_robots_txt_allows_public_pages_and_assets_and_excludes_admin_in_prod(self):
+        with self.assertNumQueries(0):
+            response = self.client.get('/robots.txt', HTTP_HOST='iniservices.com')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
+        body = response.content.decode('utf-8')
+        self.assertEqual(
+            body,
+            (
+                'User-agent: *\n'
+                'Disallow: /admin/\n'
+                'Allow: /\n'
+                'Sitemap: https://www.iniservices.com/sitemap.xml\n'
+            ),
+        )
+
+        rp = RobotFileParser()
+        rp.parse(body.splitlines())
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/'))
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/gallery'))
+        self.assertTrue(rp.can_fetch('*', 'https://www.iniservices.com/static/style/index.css'))
+        self.assertTrue(
+            rp.can_fetch('*', 'https://www.iniservices.com/static/img/gallery/01-powerwash-exterior.webp')
+        )
+        self.assertFalse(rp.can_fetch('*', 'https://www.iniservices.com/admin/'))
+        self.assertFalse(rp.can_fetch('*', 'https://www.iniservices.com/admin/login/'))
+        self.assertEqual(rp.site_maps(), ['https://www.iniservices.com/sitemap.xml'])
+
+        head_resp = self.client.head('/robots.txt')
+        self.assertEqual(head_resp.status_code, 200)
+        self.assertEqual(head_resp['Content-Type'], 'text/plain; charset=utf-8')
+
+        self.client.get('/')
+        csrf_token = self.client.cookies[settings.CSRF_COOKIE_NAME].value
+        post_resp = self.client.post(
+            '/robots.txt',
+            {'csrfmiddlewaretoken': csrf_token},
+            HTTP_ORIGIN='https://testserver',
+        )
+        self.assertEqual(post_resp.status_code, 405)
+
+    @override_settings(ALLOW_INDEXING=True)
+    def test_sitemap_xml_returns_valid_xml_with_only_canonical_urls_in_prod(self):
+        with self.assertNumQueries(0):
+            response = self.client.get(
+                '/sitemap.xml?utm_source=ignored',
+                HTTP_HOST='staging.iniservices.com',
+                HTTP_X_FORWARDED_PROTO='http',
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/xml; charset=utf-8')
+
+        root = ET.fromstring(response.content)
+        ns = '{http://www.sitemaps.org/schemas/sitemap/0.9}'
+        self.assertEqual(root.tag, f'{ns}urlset')
+        url_elements = list(root)
+        self.assertEqual(len(url_elements), 2)
+        locs = []
+        for elem in url_elements:
+            self.assertEqual(elem.tag, f'{ns}url')
+            children = list(elem)
+            self.assertEqual([child.tag for child in children], [f'{ns}loc'])
+            locs.append(children[0].text)
+        self.assertEqual(
+            locs,
+            [
+                'https://www.iniservices.com/',
+                'https://www.iniservices.com/gallery',
+            ],
+        )
+
+        head_resp = self.client.head('/sitemap.xml')
+        self.assertEqual(head_resp.status_code, 200)
+        self.assertEqual(head_resp['Content-Type'], 'application/xml; charset=utf-8')
+
+        self.client.get('/')
+        csrf_token = self.client.cookies[settings.CSRF_COOKIE_NAME].value
+        post_resp = self.client.post(
+            '/sitemap.xml',
+            {'csrfmiddlewaretoken': csrf_token},
+            HTTP_ORIGIN='https://testserver',
+        )
+        self.assertEqual(post_resp.status_code, 405)

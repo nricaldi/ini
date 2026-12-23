@@ -350,6 +350,9 @@ if sys.argv[1] == "staging":
     assert settings.DISABLE_CONTACT_EMAIL and not settings.ANYMAIL.get("RESEND_API_KEY"), (
         "Staging must disable contact email and omit RESEND_API_KEY"
     )
+    assert not getattr(settings, "ALLOW_INDEXING", False), (
+        "Staging must disable search indexing and sitemap publication"
+    )
 else:
     assert not settings.DISABLE_CONTACT_EMAIL, "Prod must enable contact email"
     assert (
@@ -357,6 +360,10 @@ else:
         and settings.DEFAULT_FROM_EMAIL
         and settings.CONTACT_RECIPIENT_EMAIL
     ), "Prod must configure RESEND_API_KEY, DEFAULT_FROM_EMAIL, and CONTACT_RECIPIENT_EMAIL"
+    if hasattr(settings, "ALLOW_INDEXING"):
+        assert settings.ALLOW_INDEXING, (
+            "Prod must enable search indexing and sitemap publication"
+        )
 PY
 
 # 3. Create collision-resistant release dir with durable phase state.
