@@ -88,8 +88,8 @@ jobs:
             test "$status" = 200
             grep -Fq "$expected" "$APP_STATE_DIR/response.html"
           }
-          check_route / '<title>INI Services</title>'
-          check_route /gallery '<title>INI Gallery</title>'
+          check_route / '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>'
+          check_route /gallery '<title>Handyman Project Gallery - Northern Virginia | INI Services</title>'
           grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$APP_STATE_DIR/response.html"
           grep -Fq '/static/img/gallery/09-closet-shelves.webp' "$APP_STATE_DIR/response.html"
           admin_redirect="$(curl --fail --silent --show-error --max-time 5 \
@@ -304,7 +304,7 @@ jobs:
             fi
           }
           curl_proxy -fsS --retry 15 --retry-all-errors --cacert "$ca_cert" -D "$hdrs" 'https://www.prod.localhost/?utm_source=smoke' -o "$body"
-          grep -Fq '<title>INI Services</title>' "$body"
+          grep -Fq '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>' "$body"
           test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$body")" = 1
           assert_no_x_robots
 
@@ -350,11 +350,11 @@ jobs:
             grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           done
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/ -o "$body"
-          grep -Fq '<title>INI Services</title>' "$body"
+          grep -Fq '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>' "$body"
           test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$body")" = 1
           grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/gallery -o "$body"
-          grep -Fq '<title>INI Gallery</title>' "$body"
+          grep -Fq '<title>Handyman Project Gallery - Northern Virginia | INI Services</title>' "$body"
           test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$body")" = 1
           grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
           grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"

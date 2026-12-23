@@ -1,3 +1,4 @@
+from html.parser import HTMLParser
 import json
 import logging
 from pathlib import Path
@@ -18,6 +19,7 @@ from requests import Response, Timeout
 
 from .gallery import GALLERY_IMAGES
 from .models import ContactSubmission, Image, Testimonial
+from .seo import serialize_json_ld
 
 
 @override_settings(
@@ -66,7 +68,10 @@ class SiteFlowsTests(TestCase):
             for i in range(1, 5)
         ]
         response = self.client.get('/')
-        self.assertContains(response, '<title>INI Services</title>')
+        self.assertContains(
+            response,
+            '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>',
+        )
         self.assertEqual(list(response.context['last_three']), [reviews[3], reviews[2], reviews[1]])
         self.assertContains(response, 'Review 4')
         self.assertNotContains(response, 'Review 1')
@@ -76,20 +81,24 @@ class SiteFlowsTests(TestCase):
         self.assertNotContains(response, 'action="/create_review"')
         self.assertNotContains(response, 'Leave a review')
 
-        # Three click-to-call links including the second business number
+        # Single verified business phone across click-to-call links; secondary removed
         html = response.content.decode()
-        self.assertEqual(html.count('href="tel:+1-703-582-9734"'), 2)
-        self.assertEqual(html.count('href="tel:+1-571-778-9227"'), 1)
-        self.assertContains(response, '(703)-582-9734')
-        self.assertContains(response, '(571)-778-9227')
+        self.assertGreaterEqual(html.count('href="tel:+17035829734"'), 3)
+        self.assertContains(response, '(703) 582-9734')
+        self.assertNotIn('778-9227', html)
+        self.assertNotIn('5717789227', html)
 
         # Footer copyright and navigation links
-        self.assertContains(response, '&copy; 2020 INI Services All rights reserved')
+        self.assertContains(
+            response,
+            '&copy; INI Services. All rights reserved. | '
+            '<a href="tel:+17035829734">(703) 582-9734</a>',
+        )
         self.assertContains(
             response,
             '<p><a href="#">Home</a> | <a href="#about">About</a> | '
-            '<a href="#services">Services</a> | <a href="/gallery">Gallery</a> | '
-            '<a href="#contact">Contact</a></p>',
+            '<a href="#services">Services</a> | <a href="#service-area">Service Area</a> | '
+            '<a href="/gallery">Gallery</a> | <a href="#contact">Contact</a></p>',
         )
 
     def test_public_testimonial_submission_endpoint_is_disabled(self):
@@ -125,12 +134,15 @@ class SiteFlowsTests(TestCase):
             response = self.client.get('/gallery')
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, '<title>INI Gallery</title>')
+        self.assertContains(
+            response,
+            '<title>Handyman Project Gallery - Northern Virginia | INI Services</title>',
+        )
         self.assertContains(response, '/static/style/gallery.css')
         self.assertEqual(list(response.context['all_images']), list(GALLERY_IMAGES))
 
         html = response.content.decode()
-        self.assertEqual(html.count('<div class="wrapper">'), 9)
+        self.assertEqual(html.count('<div class="wrapper" tabindex="0">'), 9)
         self.assertNotIn('/media/', html)
         self.assertNotIn('amazonaws', html)
         self.assertNotIn(self.legacy_image.name, html)
@@ -637,3 +649,258 @@ class TechnicalSeoTests(TestCase):
         self.assertEqual(root.tag, f'{ns}urlset')
         locs = [elem.findtext(f'{ns}loc') for elem in root]
         self.assertEqual(locs, ['https://www.iniservices.com/', 'https://www.iniservices.com/gallery'])
+
+
+class _PageSeoParser(HTMLParser):
+    """Minimal HTML parser to inspect titles, meta tags, headings, links, and JSON-LD."""
+
+    def __init__(self):
+        super().__init__()
+        self.captured = {'title': [], 'h1': [], 'h3': [], 'json-ld': []}
+        self.meta_by_name = {}
+        self.links = []
+        self.nested_button_in_anchor = False
+        self._anchor_depth = 0
+        self._capture_stack = []
+        self._in_non_visible_tag = 0
+        self._visible_chunks = []
+
+    @property
+    def visible_text(self):
+        return ' '.join(''.join(self._visible_chunks).split())
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag in ('script', 'style'):
+            self._in_non_visible_tag += 1
+        if tag == 'meta':
+            name = (attr_map.get('name') or '').lower()
+            if name:
+                self.meta_by_name.setdefault(name, []).append(attr_map.get('content', ''))
+        elif tag == 'a':
+            self._anchor_depth += 1
+            if 'href' in attr_map:
+                self.links.append(attr_map['href'])
+        elif tag == 'button' and self._anchor_depth > 0:
+            self.nested_button_in_anchor = True
+        elif tag in ('title', 'h1', 'h3'):
+            self._capture_stack.append((tag, []))
+        elif tag == 'script' and (attr_map.get('type') or '').lower() == 'application/ld+json':
+            self._capture_stack.append(('json-ld', []))
+
+    def handle_endtag(self, tag):
+        if tag in ('script', 'style') and self._in_non_visible_tag > 0:
+            self._in_non_visible_tag -= 1
+        if tag == 'a' and self._anchor_depth > 0:
+            self._anchor_depth -= 1
+        elif self._capture_stack:
+            target = 'json-ld' if tag == 'script' else tag
+            if self._capture_stack[-1][0] == target:
+                kind, chunks = self._capture_stack.pop()
+                raw = ''.join(chunks)
+                self.captured[kind].append(raw if kind == 'json-ld' else ' '.join(raw.split()))
+
+    def handle_data(self, data):
+        if self._in_non_visible_tag == 0:
+            self._visible_chunks.append(data)
+        if self._capture_stack:
+            self._capture_stack[-1][1].append(data)
+
+
+@override_settings(
+    ALLOWED_HOSTS=['testserver', 'staging.iniservices.com'],
+    SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+)
+class LocalSeoContentTests(TestCase):
+    def setUp(self):
+        self.client = Client(HTTP_HOST='testserver', HTTP_X_FORWARDED_PROTO='https')
+
+    def _parse(self, path, **extra):
+        response = self.client.get(path, **extra)
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode('utf-8')
+        parser = _PageSeoParser()
+        parser.feed(html)
+        parser.close()
+        return html, parser
+
+    def test_unique_metadata_no_keywords_and_single_h1_per_page(self):
+        home_html, home = self._parse('/')
+        _, gallery = self._parse('/gallery')
+
+        home_titles = home.captured['title']
+        gallery_titles = gallery.captured['title']
+        self.assertEqual(len(home_titles), 1)
+        self.assertEqual(len(gallery_titles), 1)
+        self.assertNotEqual(home_titles[0], gallery_titles[0])
+        self.assertIn('INI Services', home_titles[0])
+        self.assertIn('Gainesville, VA', home_titles[0])
+        self.assertIn('Northern Virginia', home_titles[0])
+        self.assertIn('INI Services', gallery_titles[0])
+
+        self.assertEqual(len(home.meta_by_name.get('description', [])), 1)
+        self.assertEqual(len(gallery.meta_by_name.get('description', [])), 1)
+        self.assertNotEqual(
+            home.meta_by_name['description'][0],
+            gallery.meta_by_name['description'][0],
+        )
+        self.assertIn('(703) 582-9734', home.meta_by_name['description'][0])
+        self.assertIn('free quote', home.meta_by_name['description'][0].lower())
+        self.assertIn('free quote', gallery.meta_by_name['description'][0].lower())
+
+        # Obsolete meta keywords removed on both pages
+        self.assertNotIn('keywords', home.meta_by_name)
+        self.assertNotIn('keywords', gallery.meta_by_name)
+
+        # Single H1 per page
+        home_h1s = home.captured['h1']
+        self.assertEqual(len(home_h1s), 1)
+        self.assertIn('Gainesville, VA', home_h1s[0])
+        self.assertIn('Northern Virginia', home_h1s[0])
+        self.assertIn('Washington, DC', home_html)
+        self.assertEqual(len(gallery.captured['h1']), 1)
+
+        # No nested <button> inside <a>
+        self.assertFalse(home.nested_button_in_anchor)
+        self.assertFalse(gallery.nested_button_in_anchor)
+
+    def test_phone_brand_experience_and_service_area_facts(self):
+        home_html, home = self._parse('/')
+        gallery_html, gallery = self._parse('/gallery')
+
+        for page_name, html, parsed in (('home', home_html, home), ('gallery', gallery_html, gallery)):
+            tel_links = [href for href in parsed.links if href.startswith('tel:')]
+            self.assertTrue(tel_links, f'Expected tel: links on {page_name}')
+            self.assertTrue(
+                all(href == 'tel:+17035829734' for href in tel_links),
+                f'Unexpected tel: links on {page_name}: {tel_links}',
+            )
+            self.assertIn('(703) 582-9734', parsed.visible_text)
+            self.assertNotIn('778-9227', html)
+            self.assertNotIn('5717789227', html)
+            self.assertNotIn('I.N.I.', parsed.visible_text)
+            self.assertNotIn('DMV', parsed.visible_text)
+            self.assertNotIn('DMV', parsed.meta_by_name['description'][0])
+            self.assertNotIn('I.N.I.', parsed.meta_by_name['description'][0])
+            self.assertNotIn('fa-map-marker-alt', html)
+
+        self.assertIn('mailto:ini1services@gmail.com', home.links)
+        self.assertIn('id="service-area"', home_html)
+        self.assertIn('Gainesville, Virginia', home_html)
+        self.assertIn('Northern Virginia', home_html)
+        self.assertIn('Washington, DC', home_html)
+        self.assertIn(
+            'For projects in Southern Maryland, contact us to confirm availability.',
+            home_html,
+        )
+        self.assertIn('20+', home_html)
+        self.assertIn('2,000+', home_html)
+        self.assertNotIn('<h3>16</h3>', home_html)
+        self.assertIn('installing video doorbells', home_html.lower())
+        self.assertIn('building decks', home_html.lower())
+
+    def test_seven_balanced_services_and_cross_page_links(self):
+        home_html, home = self._parse('/')
+        _, gallery = self._parse('/gallery')
+
+        for category in (
+            'Interior',
+            'Kitchen',
+            'Bedroom',
+            'Exterior',
+            'Plumbing',
+            'Bathroom',
+            'Electrical',
+        ):
+            self.assertIn(category, home.captured['h3'])
+
+        self.assertIn('Video Doorbells', home_html)
+        self.assertIn('Decks', home_html)
+        self.assertGreaterEqual(home.links.count('/gallery'), 3)
+        self.assertIn('#contact', home.links)
+
+        self.assertIn('/#contact', gallery.links)
+        self.assertIn('/#services', gallery.links)
+
+    def test_homepage_json_ld_schema_canonical_urls_and_safe_serialization(self):
+        _, home = self._parse(
+            '/?utm_source=test',
+            HTTP_HOST='staging.iniservices.com',
+            HTTP_X_FORWARDED_PROTO='http',
+        )
+        _, gallery = self._parse('/gallery')
+
+        self.assertEqual(len(home.captured['json-ld']), 1)
+        self.assertEqual(len(gallery.captured['json-ld']), 0)
+
+        raw_block = home.captured['json-ld'][0]
+        self.assertNotIn('staging.iniservices.com', raw_block)
+        self.assertNotIn('http://', raw_block)
+        self.assertNotIn('Maryland', raw_block)
+        self.assertNotIn('778-9227', raw_block)
+        self.assertNotIn('5717789227', raw_block)
+
+        data = json.loads(raw_block)
+        self.assertEqual(data['@context'], 'https://schema.org')
+        by_type = {node['@type']: node for node in data['@graph']}
+        self.assertEqual(set(by_type), {'Organization', 'Service'})
+
+        org = by_type['Organization']
+        self.assertEqual(org['@id'], 'https://www.iniservices.com/#organization')
+        self.assertEqual(org['name'], 'INI Services')
+        self.assertEqual(org['url'], 'https://www.iniservices.com/')
+        self.assertEqual(org['logo'], 'https://www.iniservices.com/static/img/logo-gray.svg')
+        self.assertEqual(org['telephone'], '+17035829734')
+        self.assertEqual(org['email'], 'ini1services@gmail.com')
+        self.assertEqual(
+            org['address'],
+            {
+                '@type': 'PostalAddress',
+                'addressLocality': 'Gainesville',
+                'addressRegion': 'VA',
+                'addressCountry': 'US',
+            },
+        )
+        for forbidden in (
+            'streetAddress',
+            'postalCode',
+            'geo',
+            'hasMap',
+            'sameAs',
+            'foundingDate',
+            'aggregateRating',
+            'review',
+        ):
+            self.assertNotIn(forbidden, org)
+            self.assertNotIn(forbidden, org['address'])
+
+        expected_areas = [
+            {'@type': 'AdministrativeArea', 'name': 'Northern Virginia'},
+            {'@type': 'City', 'name': 'Washington, DC'},
+        ]
+        self.assertEqual(org['areaServed'], expected_areas)
+
+        service = by_type['Service']
+        self.assertEqual(service['@id'], 'https://www.iniservices.com/#handyman-service')
+        self.assertEqual(service['url'], 'https://www.iniservices.com/#services')
+        self.assertEqual(service['provider'], {'@id': 'https://www.iniservices.com/#organization'})
+        self.assertEqual(service['areaServed'], expected_areas)
+
+        catalog_names = [
+            item['itemOffered']['name']
+            for item in service['hasOfferCatalog']['itemListElement']
+        ]
+        self.assertEqual(
+            catalog_names,
+            ['Interior', 'Kitchen', 'Bedroom', 'Exterior', 'Plumbing', 'Bathroom', 'Electrical'],
+        )
+
+        # Safe escaping against </script> breakout
+        escaped = serialize_json_ld({'note': '</script><img src=x>&\u2028\u2029'})
+        self.assertNotIn('<', escaped)
+        self.assertNotIn('>', escaped)
+        self.assertNotIn('&', escaped)
+        self.assertEqual(
+            json.loads(escaped),
+            {'note': '</script><img src=x>&\u2028\u2029'},
+        )

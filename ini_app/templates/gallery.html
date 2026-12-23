@@ -1,22 +1,29 @@
 {% extends "base.html" %}
 {% load static %}
 
-{% block title %}INI Gallery{% endblock %}
+{% block title %}Handyman Project Gallery - Northern Virginia | INI Services{% endblock %}
 
 {% block extra_head %}
+    <meta name="description" content="Browse completed INI Services handyman work: hardwood flooring, bathroom and shower tile, brick repair, powerwashing, and closet shelving. Request a free quote.">
     <link rel="stylesheet" href="{% static 'style/gallery.css' %}">
 {% endblock %}
 
 {% block nav_links %}
                 <li><a href="{% url 'home' %}">Home</a></li>
+                <li><a href="{% url 'home' %}#services">Services</a></li>
+                <li><a href="{% url 'home' %}#contact">Contact</a></li>
 {% endblock %}
 
 {% block content %}
     <main>
-        <h1 class="anim2">Our Recent Work</h1>
+        <div class="gallery-intro">
+            <h1 class="anim2">Handyman Project <span>Gallery</span></h1>
+            <p>Browse recent home repairs and improvements completed by INI Services, including hardwood flooring, bathroom and shower tile, brick column repair, exterior powerwashing, and closet shelving. Have a project in mind? <a href="{% url 'home' %}#contact">Request a free quote</a> or call <a href="tel:+17035829734">(703) 582-9734</a>.</p>
+        </div>
+
         <div class="img-grid">
             {% for image in all_images %}
-                <div class="wrapper">
+                <div class="wrapper" tabindex="0">
                     <img src="{% static image.static_path %}" alt="{{ image.alt }}" width="{{ image.width }}" height="{{ image.height }}"{% if forloop.counter > 3 %} loading="lazy"{% endif %} decoding="async">
                     <div class="overlay">
                         <h2>{{ image.title }}</h2>
@@ -25,5 +32,22 @@
                 </div>
             {% endfor %}
         </div>
+
+        <section class="gallery-cta" aria-labelledby="gallery-cta-heading">
+            <h2 id="gallery-cta-heading">Ready for a <span>Free Quote</span>?</h2>
+            <p>INI Services is based in Gainesville, Virginia and serves Northern Virginia and Washington, DC. For projects in Southern Maryland, contact us to confirm availability.</p>
+            <div class="gallery-cta-actions">
+                <a href="{% url 'home' %}#contact" class="btn btn-red-solid">Request a Free Quote</a>
+                <a href="tel:+17035829734" class="btn btn-dark">Call (703) 582-9734</a>
+            </div>
+            <p class="gallery-services-link"><a href="{% url 'home' %}#services">View all INI Services handyman categories</a></p>
+        </section>
     </main>
+
+    <footer>
+        <div class="footer-container">
+            <p>&copy; INI Services. All rights reserved. | <a href="tel:+17035829734">(703) 582-9734</a></p>
+            <p><a href="{% url 'home' %}">Home</a> | <a href="{% url 'home' %}#about">About</a> | <a href="{% url 'home' %}#services">Services</a> | <a href="{% url 'home' %}#service-area">Service Area</a> | <a href="{% url 'gallery' %}">Gallery</a> | <a href="{% url 'home' %}#contact">Contact</a></p>
+        </div>
+    </footer>
 {% endblock %}
