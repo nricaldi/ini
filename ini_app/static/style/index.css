@@ -6,6 +6,7 @@
     --dark-gray: #313131;
     --light-gray: #F7F7F7;
     --red: #C73039;
+    --header-offset: 11vh;
  }
 
 * {
@@ -116,24 +117,18 @@ footer a:focus-visible {
 #services,
 #service-area,
 #contact {
-    scroll-margin-top: 11vh;
+    scroll-margin-top: var(--header-offset);
 }
 
 @media(min-width: 768px) {
-    #about,
-    #services,
-    #service-area,
-    #contact {
-        scroll-margin-top: 8rem;
+    :root {
+        --header-offset: 8rem;
     }
 }
 
 @media(min-width: 1200px) {
-    #about,
-    #services,
-    #service-area,
-    #contact {
-        scroll-margin-top: 8.5rem;
+    :root {
+        --header-offset: 8.5rem;
     }
 
     .btn {
@@ -322,7 +317,7 @@ nav {
 
 .hero{
     box-sizing: border-box;
-    padding: 14vh 5% 18vh;
+    padding: max(14vh, var(--header-offset)) 5% 18vh;
     min-height: 90vh;
     background: url('../img/small-dc-4k.png') repeat-x;
     background-size: cover;

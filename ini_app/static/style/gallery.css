@@ -109,7 +109,7 @@ main h1 {
 
 @media(min-width: 768px) {
     main{
-        padding-top: 15vh;
+        padding-top: max(15vh, var(--header-offset, 8rem));
     }
 
     .wrapper {
