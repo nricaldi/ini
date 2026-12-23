@@ -44,9 +44,9 @@ Deployments follow a single-branch trunk (`master`) and bare SemVer tag
 (`X.Y.Z`) release workflow automated through
 [`.github/workflows/deployment-smoke.yml`](.github/workflows/deployment-smoke.yml):
 
-1. Smoke checks (`compose-smoke`, `shared-proxy-smoke`, `image-deploy-smoke`)
-   verify the Compose stacks, proxy isolation, and `ini-deploy` lifecycle on
-   every pull request and on pushes to `master`.
+1. The `smoke` check builds the Docker image, runs `manage.py test`, scans for
+   forbidden files, validates Compose overlays and the Caddyfile, and verifies
+   basic HTTP boot on every pull request and push to `master`.
 2. Merging a pull request into `master` publishes (or reuses) an immutable
    image in `ghcr.io/nricaldi/ini` and automatically deploys it to
    `ini-staging` via `/usr/local/sbin/ini-deploy`.
