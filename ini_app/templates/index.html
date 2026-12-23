@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% load static %}
 
-{% block title %}INI Services{% endblock %}
+{% block title %}Gainesville, VA and Northern Virginia Handyman | INI Services{% endblock %}
 
 {% block extra_head %}
-    <meta name="description" content="We are the most professional home improvement service in the DC Maryland Virgina area. Contact us today to receive a free quote.">
-    <meta name="keywords" content="Home Improvement, Handyman, Construction, Remodel, Repair, Home Remodel, Home Repair">
+    <meta name="description" content="INI Services is a Gainesville, VA handyman team serving Northern Virginia and Washington, DC with 20+ years of experience. Call (703) 582-9734 for a free quote.">
+    <script type="application/ld+json">{{ home_json_ld }}</script>
     <script src="https://kit.fontawesome.com/7e3e6f27d8.js" crossorigin="anonymous"></script>
 {% endblock %}
 
@@ -20,252 +20,229 @@
 {% block content %}
     <section class="hero" id="bg">
         <div id="heading">
-            <h1 class="anim1">We build <span>your</span> dreams</h1>
-            <h1 class="anim1">into <span>reality.</span></h1>
+            <h1 class="anim1">Handyman services in <span>Gainesville, VA</span> and across <span>Northern Virginia</span></h1>
+            <div class="hero-supporting anim1">
+                <p class="hero-slogan">We build <span>your</span> dreams into <span>reality.</span></p>
+                <p class="hero-lead">Serving Northern Virginia and Washington, DC with general handyman repairs and improvements—from installing video doorbells to building decks.</p>
+                <div class="hero-actions">
+                    <a href="#contact" class="btn btn-red-solid">Request a Free Quote</a>
+                    <a href="tel:+17035829734" class="btn btn-dark">Call (703) 582-9734</a>
+                </div>
+            </div>
         </div>
     </section>
 
     <section id="about" tabindex="-1">
         <div class="about-grid">
-
             <div class="about-image"></div>
-        
+
             <h2><span>About</span> Us</h2>
-            <p>We are the most professional home improvement service in the DMV area. I.N.I. offers
-                 you the most cost effective way to get all your jobs done quickly and professionally. 
-                 No job too big. No job too small. Contact us today and get those odd jobs finished 
-                 quickly and hassle free!</p>
-        
+            <p>INI Services is a Gainesville, Virginia based general handyman team serving homeowners across Northern Virginia and Washington, DC. From small fixes like installing video doorbells to larger projects like building decks, we handle home repairs and improvements efficiently and cleanly. Request a free quote today or browse our <a href="{% url 'gallery' %}" class="inline-link-light">project gallery</a>.</p>
+
             <div class="red">
                 <div>
-                    <h4>Call For a free Quote:</h4>
-                    <h4 class="number"><a href="tel:+1-703-582-9734">(703)-582-9734</a></h4>
+                    <p class="quote-label">Call for a Free Quote:</p>
+                    <p class="number"><a href="tel:+17035829734">(703) 582-9734</a></p>
                 </div>
             </div>
-            
-            <a href="#contact" class="message"><button class="btn btn-light">Message Us</button></a>
+
+            <a href="#contact" class="message btn btn-light">Request a Free Quote</a>
+        </div>
     </section>
-        
-    <div class="carousel" id="services" tabindex="-1">
+
+    <section id="services" class="services-section" tabindex="-1">
         <h2>Our <span>Services</span></h2>
-        <button type="button" class="carousel__button carousel__button--left hidden" aria-label="Previous service">
-            <img src="{% static 'img/arrow-left.svg' %}" alt="">
-        </button>
+        <p class="section-intro">Our general handyman team takes on home repairs and upgrades of every size across Northern Virginia and Washington, DC—from installing video doorbells and fixing leaks to tile work and building decks.</p>
 
-        <div class="carousel__track-container">
-            <ul class="carousel__track">
-                <li class="carousel__slide current-slide" id="service1">
-                    <div class="service service1">
-                        <div>
-                            <h3>Interior</h3>
-                            <button class="btn btn-red info current-m-button">More Info</button>
+        <div class="carousel">
+            <button type="button" class="carousel__button carousel__button--left hidden" aria-label="Previous service">
+                <img src="{% static 'img/arrow-left.svg' %}" alt="">
+            </button>
+
+            <div class="carousel__track-container">
+                <ul class="carousel__track">
+                    <li class="carousel__slide current-slide" id="service1">
+                        <div class="service service1">
+                            <div>
+                                <h3>Interior</h3>
+                            </div>
+
+                            <div class="more-info">
+                                <ul>
+                                    <li>Flooring</li>
+                                    <li>Doors</li>
+                                    <li>Mirrors</li>
+                                    <li>Pictures</li>
+                                    <li>Windows</li>
+                                    <li>Carpentry</li>
+                                    <li>Shelving &amp; Storage</li>
+                                    <li>Furniture Assembly</li>
+                                    <li>Painting</li>
+                                    <li>Wallpaper</li>
+                                    <li>Blinds &amp; Curtains</li>
+                                    <li>General Repairs</li>
+                                </ul>
+                            </div>
                         </div>
+                    </li>
 
-                        <div class="more-info">
-                            <ul>
-                                <li>Flooring</li>
-                                <li>Doors</li>
-                                <li>Mirrors</li>
-                                <li>Pictures</li>
-                                <li>Windows</li>
-                                <li>Carpentry</li>
-                                <li>Shelving / storage assembly</li>
-                                <li>Furniture assembly</li>
-                                <li>Painting</li>
-                                <li>Wallpaper</li>
-                                <li>Blinds/curtains</li>
-                                <li>General Repairs</li>
-                            </ul>
-                            <button class="btn btn-red info current-l-button">Less Info</button>
+                    <li class="carousel__slide">
+                        <div class="service service2">
+                            <div>
+                                <h3>Kitchen</h3>
+                            </div>
+
+                            <div class="more-info">
+                                <ul>
+                                    <li>Sinks</li>
+                                    <li>Garbage Disposals</li>
+                                    <li>Countertops</li>
+                                    <li>Cabinets</li>
+                                    <li>Appliances</li>
+                                </ul>
+                            </div>
                         </div>
-                    </div>
-                </li>
-                <li class="carousel__slide">
-                    <div class="service service2">
-                        <div>
-                            <h3>Kitchen</h3>
-                            <button class="btn btn-red info">More Info</button>
+                    </li>
+
+                    <li class="carousel__slide">
+                        <div class="service service3">
+                            <div>
+                                <h3>Bedroom</h3>
+                            </div>
+
+                            <div class="more-info">
+                                <ul>
+                                    <li>Closets</li>
+                                    <li>Shelving</li>
+                                    <li>Organizers</li>
+                                    <li>Furniture Assembly</li>
+                                    <li>Appliances</li>
+                                </ul>
+                            </div>
                         </div>
+                    </li>
 
-                        <div class="more-info">
-                            <ul>
-                                <li>Sinks</li>
-                                <li>Garbage Disposal</li>
-                                <li>Counter Tops</li>
-                                <li>Cabinets</li>
-                                <li>Appliances</li>
+                    <li class="carousel__slide" id="service4">
+                        <div class="service service4">
+                            <div>
+                                <h3>Exterior</h3>
+                            </div>
 
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
+                            <div class="more-info">
+                                <ul>
+                                    <li>Decks</li>
+                                    <li>Fences &amp; Gates</li>
+                                    <li>Gutters</li>
+                                    <li>Siding, Fascia &amp; Soffit</li>
+                                    <li>Windows</li>
+                                    <li>Caulking</li>
+                                    <li>Brickwork</li>
+                                    <li>Stone &amp; Decorative Walkways</li>
+                                    <li>Cement</li>
+                                    <li>Painting</li>
+                                    <li>Powerwashing</li>
+                                    <li>Pet Doors</li>
+                                </ul>
+                            </div>
                         </div>
-                    </div>
-                </li>
+                    </li>
 
+                    <li class="carousel__slide">
+                        <div class="service service5">
+                            <div>
+                                <h3>Plumbing</h3>
+                            </div>
 
-
-
-                <li class="carousel__slide">
-                    <div class="service service3">
-                        <div>
-                            <h3>Bedroom</h3>
-                            <button class="btn btn-red info">More Info</button>
+                            <div class="more-info">
+                                <ul>
+                                    <li>Fixtures</li>
+                                    <li>Leaks</li>
+                                    <li>Water Supplies</li>
+                                    <li>Toilet Repair</li>
+                                    <li>Sinks</li>
+                                    <li>Washing Machines &amp; Dishwashers</li>
+                                </ul>
+                            </div>
                         </div>
+                    </li>
 
-                        <div class="more-info">
-                            <ul>
-                                <li>Closets</li>
-                                <li>Shelving</li>
-                                <li>Organizer</li>
-                                <li>Furniture Assembly</li>
-                                <li>Appliances</li>
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
+                    <li class="carousel__slide">
+                        <div class="service service6">
+                            <div>
+                                <h3>Bathroom</h3>
+                            </div>
+
+                            <div class="more-info">
+                                <ul>
+                                    <li>Tiles</li>
+                                    <li>Showers</li>
+                                    <li>Toilets</li>
+                                    <li>Sinks</li>
+                                    <li>Towel Racks</li>
+                                    <li>Grout</li>
+                                </ul>
+                            </div>
                         </div>
-                    </div>
+                    </li>
 
-                </li>
+                    <li class="carousel__slide">
+                        <div class="service service7">
+                            <div>
+                                <h3>Electrical</h3>
+                            </div>
 
-
-                <li class="carousel__slide" id="service4">
-                    <div class="service service4">
-                        <div>
-                            <h3>Exterior</h3>
-                            <button class="btn btn-red info">More Info</button>
+                            <div class="more-info">
+                                <ul>
+                                    <li>Video Doorbells</li>
+                                    <li>Light &amp; Dimmer Switches</li>
+                                    <li>Ceiling Fans</li>
+                                    <li>Extractor Fans</li>
+                                    <li>Circuit Breakers</li>
+                                    <li>Outlets &amp; Sockets</li>
+                                </ul>
+                            </div>
                         </div>
+                    </li>
+                </ul>
+            </div>
 
-                        <div class="more-info">
-                            <ul>
-                                <li>Fences / Gates</li>
-                                <li>Gutters</li>
-                                <li>Siding, Fascia, and Soffit</li>
-                                <li>Windows</li>
-                                <li>Caulking</li>
-                                <li>Brick work</li>
-                                <li>Stone/Decorative Walkway</li>
-                                <li>Cement</li>
-                                <li>Painting</li>
-                                <li>Pet homes/doors</li>
+            <button type="button" class="carousel__button carousel__button--right" aria-label="Next service">
+                <img src="{% static 'img/arrow-right.svg' %}" alt="">
+            </button>
 
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
-                        </div>
-                    </div>
-                </li>
-
-
-                <li class="carousel__slide">
-                    <div class="service service5">
-                        <div>
-                            <h3>Plumbing</h3>
-                            <button class="btn btn-red info">More Info</button>
-                        </div>
-
-                        <div class="more-info">
-                            <ul>
-                                <li>Fixtures</li>
-                                <li>Leaks</li>
-                                <li>Water supplies</li>
-                                <li>Toilet Repair</li>
-                                <li>Sinks</li>
-                                <li>Washing Machines / Dishwashers</li>
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
-                        </div>
-                    </div>
-                </li>
-
-
-                <li class="carousel__slide">
-                    <div class="service service6">
-                        <div>
-                            <h3>Bathroom</h3>
-                            <button class="btn btn-red info">More Info</button>
-                        </div>
-        
-                        <div class="more-info">
-                            <ul>
-                                <li>Tiles</li>
-                                <li>Showers</li>
-                                <li>Toilets</li>
-                                <li>Sinks</li>
-                                <li>Towel Racks</li>
-                                <li>Grout</li>
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
-                        </div>
-                    </div>
-                </li>
-
-
-                <li class="carousel__slide">
-                    <div class="service service7">
-                        <div>
-                            <h3>Electrical</h3>
-                            <button class="btn btn-red info">More Info</button>
-                        </div>
-        
-                        <div class="more-info">
-                            <ul>
-                                <li>Light / Dimmer switches</li>
-                                <li>Ceiling Fans</li>
-                                <li>Extractor Fans</li>
-                                <li>Circuit Breaker</li>
-                                <li>Sockets</li>
-                            </ul>
-                            <button class="btn btn-red info">Less Info</button>
-                        </div>
-                    </div>
-                </li>
-            </ul>
+            <div class="carousel__nav">
+                <button type="button" aria-label="Show service 1" class="carousel__indicator current-slide"></button>
+                <button type="button" aria-label="Show service 2" class="carousel__indicator"></button>
+                <button type="button" aria-label="Show service 3" class="carousel__indicator"></button>
+                <button type="button" aria-label="Show service 4" class="carousel__indicator"></button>
+                <button type="button" aria-label="Show service 5" class="carousel__indicator"></button>
+                <button type="button" aria-label="Show service 6" class="carousel__indicator"></button>
+                <button type="button" aria-label="Show service 7" class="carousel__indicator"></button>
+            </div>
         </div>
 
-        <button type="button" class="carousel__button carousel__button--right" aria-label="Next service">
-            <img src="{% static 'img/arrow-right.svg' %}" alt="">
-        </button>
+        <p class="services-gallery-link">Want to see finished flooring, bathroom tile, brick repair, powerwashing, and closet shelving work? <a href="{% url 'gallery' %}">Explore our project gallery</a>.</p>
+    </section>
 
-        <div class="carousel__nav">
-            <button type="button" aria-label="Show service 1" class="carousel__indicator current-slide"></button>
-            <button type="button" aria-label="Show service 2" class="carousel__indicator"></button>
-            <button type="button" aria-label="Show service 3" class="carousel__indicator"></button>
-            <button type="button" aria-label="Show service 4" class="carousel__indicator"></button>
-            <button type="button" aria-label="Show service 5" class="carousel__indicator"></button>
-            <button type="button" aria-label="Show service 6" class="carousel__indicator"></button>
-            <button type="button" aria-label="Show service 7" class="carousel__indicator"></button>
-        </div>
-
-
-
-
-        
-    </div> 
-    
-    
     <section id="why">
         <div class="dont-find">
             <div class="text">
-                <p>Don't find what you're looking for? <a href="#contact">Contact us</a> and we'll get back to you ASAP.</p>
+                <p>Don't see your project listed? <a href="#contact">Request a free quote</a>, call <a href="tel:+17035829734">(703) 582-9734</a>, or <a href="{% url 'gallery' %}">browse our gallery</a>.</p>
             </div>
         </div>
         <div class="why-grid">
-
             <div class="why-image"></div>
-    
-            <h2><span>Why</span> Us</h2>
-            <p>I.N.I. values each customer and strives to provide 
-                quality service and workmanship. Our handymen 
-                arrive on time and ready to work. Our Guarantee is 
-                simple! If you’re not happy with the quality of our 
-                workmanship then we’ll make it right for free. Call 
-                us today and have your jobs taken care of quickly.</p>
-    
-            <div class="experience">
-                <h3>16</h3>
 
-                <h3>years of experience</h3>
+            <h2><span>Why</span> Us</h2>
+            <p>INI Services values every customer and focuses on dependable workmanship on every job, large or small. With 20+ years of experience and 2,000+ projects completed, our general handyman team arrives prepared to get your repairs and home improvements done right. Contact us today for a free quote.</p>
+
+            <div class="experience">
+                <h3>20+</h3>
+                <p class="stat-label">years of experience</p>
             </div>
             <div class="projects">
-                <h3>2000+</h3>
-                <h3>projects</h3>
+                <h3>2,000+</h3>
+                <p class="stat-label">projects</p>
             </div>
         </div>
     </section>
@@ -276,9 +253,9 @@
         <div class="testimonial-grid" id="testimonial-grid">
             {% for testimonial in last_three %}
             <div class="testimonial">
-                <div class="stars">
+                <div class="stars" aria-label="{{ testimonial.rating }} out of 5 stars">
                     {% for i in "x"|ljust:testimonial.rating %}
-                        <i class="fas fa-star"></i>
+                        <i class="fas fa-star" aria-hidden="true"></i>
                     {% endfor %}
                 </div>
 
@@ -291,23 +268,47 @@
         </div>
 
         {# Public testimonial submissions are disabled until spam protection and moderation are added. #}
-
     </section>
 
     <section class="how">
         <h2><span>How</span> We Work</h2>
         <div class="step-grid">
             <div class="step step1">
-                <img src="{% static 'img/lightbulb-icon.svg' %}" alt="idea">
-                <p>Find your problem.</p>
+                <img src="{% static 'img/lightbulb-icon.svg' %}" alt="">
+                <p>Share your project.</p>
             </div>
             <div class="step">
-                <img src="{% static 'img/speech-icon.svg' %}" alt="voice">
-                <p>Tell us your problem.</p>
+                <img src="{% static 'img/speech-icon.svg' %}" alt="">
+                <p>Get your free quote.</p>
             </div>
             <div class="step">
-                <img src="{% static 'img/hammer-icon.svg' %}" alt="hammer">
-                <p>We fix your problem.</p>
+                <img src="{% static 'img/hammer-icon.svg' %}" alt="">
+                <p>We get the job done.</p>
+            </div>
+        </div>
+    </section>
+
+    <section id="service-area" class="service-area" tabindex="-1">
+        <div class="service-area-container">
+            <h2>Service <span>Area</span></h2>
+            <p class="service-area-lead">Based in <strong>Gainesville, Virginia</strong>, INI Services serves homeowners across <strong>Northern Virginia</strong> and <strong>Washington, DC</strong>.</p>
+
+            <div class="service-area-grid">
+                <div class="area-card">
+                    <h3>Northern Virginia</h3>
+                    <p>Home base in Gainesville, VA, handling residential handyman repairs and home improvements across Northern Virginia.</p>
+                </div>
+                <div class="area-card">
+                    <h3>Washington, DC</h3>
+                    <p>General handyman services throughout Washington, DC—from interior fixes and tile work to exterior upgrades.</p>
+                </div>
+            </div>
+
+            <p class="service-area-note">For projects in Southern Maryland, contact us to confirm availability.</p>
+
+            <div class="service-area-actions">
+                <a href="#contact" class="btn btn-red-solid">Request a Free Quote</a>
+                <a href="tel:+17035829734" class="btn btn-dark">Call (703) 582-9734</a>
             </div>
         </div>
     </section>
@@ -318,43 +319,44 @@
                 <div class="black-bar"></div>
                 <h2><span>Reach</span> Us</h2>
                 <ul>
-                    <li><i class="fas fa-map-marker-alt"></i> DMV Area</li>
+                    <li><i class="fas fa-home" aria-hidden="true"></i> Gainesville, VA — Serving Northern Virginia &amp; Washington, DC</li>
                     <li class="dark-number">
-                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-703-582-9734">(703)-582-9734</a>
-                        <br>
-                        <i class="fas fa-phone-alt"></i> <a href="tel:+1-571-778-9227">(571)-778-9227</a>
+                        <i class="fas fa-phone-alt" aria-hidden="true"></i> <a href="tel:+17035829734">(703) 582-9734</a>
                     </li>
-                    <li><i class="fas fa-envelope"></i> ini1services@gmail.com</li>
+                    <li><i class="fas fa-envelope" aria-hidden="true"></i> <a href="mailto:ini1services@gmail.com">ini1services@gmail.com</a></li>
                 </ul>
             </div>
             <div class="contact-form">
-                <h2>Get In Touch</h2>
-    
+                <h2>Request a Free Quote</h2>
+
                 <div id="contact_results" aria-live="polite"></div>
-    
+
                 <form action="/send_mail" method="post" id="contact-form"
                     data-success-message="{% if contact_email_disabled %}Preview submission received. Email delivery is disabled.{% else %}Your message has been received.{% endif %}">
-                    {% csrf_token %} 
+                    {% csrf_token %}
                     <div class="contact-honeypot" aria-hidden="true">
                         <label for="contact-website">Website</label>
                         <input type="text" name="website" id="contact-website" tabindex="-1" autocomplete="off">
                     </div>
                     <p class="form-name">
-                        <input type="text" name="name" placeholder="Name" id="contact-name" maxlength="120"></input>
+                        <label for="contact-name" class="sr-only">Name</label>
+                        <input type="text" name="name" placeholder="Name" id="contact-name" maxlength="120">
                     </p>
-    
+
                     <p class="form-email">
-                        <input type="email" name="email" placeholder="Email" id="contact-email" maxlength="254"></input>
+                        <label for="contact-email" class="sr-only">Email</label>
+                        <input type="email" name="email" placeholder="Email" id="contact-email" maxlength="254">
                     </p>
-    
+
                     <p class="full">
-                        <textarea name="message" rows="10" placeholder="Message" id="contact-message" maxlength="5000"></textarea>
+                        <label for="contact-message" class="sr-only">Project details</label>
+                        <textarea name="message" rows="10" placeholder="Tell us about your project for a free quote" id="contact-message" maxlength="5000"></textarea>
                     </p>
-    
+
                     <p class="button">
-                        <button type="submit" class="btn btn-light">Submit</button>
-                    </p> 
-    
+                        <button type="submit" class="btn btn-light">Request a Free Quote</button>
+                    </p>
+
                 </form>
             </div>
         </div>
@@ -362,8 +364,8 @@
 
     <footer>
         <div class="footer-container">
-            <p>&copy; 2020 INI Services All rights reserved</p>
-            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="{% url 'gallery' %}">Gallery</a> | <a href="#contact">Contact</a></p>
+            <p>&copy; INI Services. All rights reserved. | <a href="tel:+17035829734">(703) 582-9734</a></p>
+            <p><a href="#">Home</a> | <a href="#about">About</a> | <a href="#services">Services</a> | <a href="#service-area">Service Area</a> | <a href="{% url 'gallery' %}">Gallery</a> | <a href="#contact">Contact</a></p>
         </div>
     </footer>
 {% endblock %}

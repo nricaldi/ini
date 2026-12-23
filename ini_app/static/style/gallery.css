@@ -6,13 +6,30 @@
 
 
 main{
-    padding-top: 11vh;
+    padding-top: 12vh;
     text-align: center;
 }
 
+.gallery-intro {
+    max-width: 820px;
+    margin: 0 auto 2rem;
+    padding: 0 5%;
+    color: var(--dark-gray);
+}
+
 main h1 {
-    padding: 1rem 1rem 0;
-    margin-bottom: 2rem;
+    padding: 1rem 0 0;
+    margin-bottom: 1rem;
+    line-height: 1.2;
+}
+
+.gallery-intro p {
+    line-height: 1.65;
+}
+
+.gallery-intro a {
+    color: var(--red);
+    font-weight: 700;
 }
 
 .img-grid {
@@ -43,6 +60,51 @@ main h1 {
 
 .overlay {
     padding: 0 1rem;
+    color: var(--dark-gray);
+}
+
+.overlay h2 {
+    font-size: 1.2rem;
+    margin-bottom: 0.4rem;
+}
+
+.overlay p {
+    line-height: 1.5;
+}
+
+.gallery-cta {
+    background: var(--light-gray);
+    color: var(--dark-gray);
+    padding: 3rem 5%;
+    margin-top: 2.5rem;
+    text-align: center;
+}
+
+.gallery-cta h2 {
+    margin-bottom: 0.9rem;
+}
+
+.gallery-cta > p {
+    max-width: 720px;
+    margin: 0 auto;
+    line-height: 1.6;
+}
+
+.gallery-cta-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 1rem;
+    margin-top: 1.5rem;
+}
+
+.gallery-services-link {
+    margin-top: 1.25rem;
+}
+
+.gallery-services-link a {
+    color: var(--red);
+    font-weight: 700;
 }
 
 @media(min-width: 768px) {
@@ -67,6 +129,11 @@ main h1 {
     .img-grid{
         grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
     }
+
+    .gallery-intro p,
+    .gallery-cta > p {
+        font-size: 1.1rem;
+    }
 }
 
 
@@ -83,7 +150,7 @@ main h1 {
     .overlay {
         position: absolute;
         top: 0;
-        background: rgba(0,0,0, .6);
+        background: rgba(0, 0, 0, .72);
         color: var(--light-gray);
         height: 100%;
         width: 100%;
@@ -96,7 +163,8 @@ main h1 {
         opacity: 0;
         transition: all 250ms ease-in-out;
     }
-    
+
+    .wrapper:hover .overlay,
     .overlay:hover {
         opacity: 1;
     }
