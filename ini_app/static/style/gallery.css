@@ -50,6 +50,11 @@ main h1 {
     background: var(--light-gray);
 }
 
+.wrapper:focus-visible {
+    outline: 3px solid var(--red);
+    outline-offset: 2px;
+}
+
 .wrapper img {
     display: block;
     width: 100%;
@@ -143,11 +148,6 @@ main h1 {
         margin: 0;
         height: 100%;
         width: 100%;
-    }
-
-    .wrapper:focus-visible {
-        outline: 3px solid var(--red);
-        outline-offset: 2px;
     }
 
     .overlay {

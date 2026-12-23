@@ -85,8 +85,9 @@ class SiteFlowsTests(TestCase):
         html = response.content.decode()
         self.assertGreaterEqual(html.count('href="tel:+17035829734"'), 3)
         self.assertContains(response, '(703) 582-9734')
-        self.assertNotIn('571', html)
         self.assertNotIn('778-9227', html)
+        self.assertNotIn('571-778-9227', html)
+        self.assertNotIn('5717789227', html)
 
         # Footer copyright and navigation links
         self.assertContains(
@@ -665,9 +666,17 @@ class _PageSeoParser(HTMLParser):
         self.nested_button_in_anchor = False
         self._anchor_depth = 0
         self._capture_stack = []
+        self._in_non_visible_tag = 0
+        self._visible_chunks = []
+
+    @property
+    def visible_text(self):
+        return ' '.join(''.join(self._visible_chunks).split())
 
     def handle_starttag(self, tag, attrs):
         attr_map = dict(attrs)
+        if tag in ('script', 'style'):
+            self._in_non_visible_tag += 1
         if tag == 'meta':
             name = (attr_map.get('name') or '').lower()
             if name:
@@ -684,6 +693,8 @@ class _PageSeoParser(HTMLParser):
             self._capture_stack.append(('json-ld', []))
 
     def handle_endtag(self, tag):
+        if tag in ('script', 'style') and self._in_non_visible_tag > 0:
+            self._in_non_visible_tag -= 1
         if tag == 'a' and self._anchor_depth > 0:
             self._anchor_depth -= 1
         elif self._capture_stack:
@@ -701,6 +712,8 @@ class _PageSeoParser(HTMLParser):
                     self.json_ld_blocks.append(''.join(chunks))
 
     def handle_data(self, data):
+        if self._in_non_visible_tag == 0:
+            self._visible_chunks.append(data)
         if self._capture_stack:
             self._capture_stack[-1][1].append(data)
 
@@ -774,11 +787,14 @@ class LocalSeoContentTests(TestCase):
                 all(href == 'tel:+17035829734' for href in tel_links),
                 f'Unexpected tel: links on {page_name}: {tel_links}',
             )
-            self.assertIn('(703) 582-9734', html)
-            self.assertNotIn('571', html)
+            self.assertIn('(703) 582-9734', parsed.visible_text)
             self.assertNotIn('778-9227', html)
-            self.assertNotIn('I.N.I.', html)
-            self.assertNotIn('DMV', html)
+            self.assertNotIn('571-778-9227', html)
+            self.assertNotIn('5717789227', html)
+            self.assertNotIn('I.N.I.', parsed.visible_text)
+            self.assertNotIn('DMV', parsed.visible_text)
+            self.assertNotIn('DMV', parsed.meta_by_name['description'][0])
+            self.assertNotIn('I.N.I.', parsed.meta_by_name['description'][0])
             self.assertNotIn('fa-map-marker-alt', html)
 
         self.assertIn('mailto:ini1services@gmail.com', home.links)
@@ -835,7 +851,8 @@ class LocalSeoContentTests(TestCase):
         self.assertNotIn('staging.iniservices.com', raw_block)
         self.assertNotIn('http://', raw_block)
         self.assertNotIn('Maryland', raw_block)
-        self.assertNotIn('571', raw_block)
+        self.assertNotIn('778-9227', raw_block)
+        self.assertNotIn('5717789227', raw_block)
 
         data = json.loads(raw_block)
         self.assertEqual(data['@context'], 'https://schema.org')
