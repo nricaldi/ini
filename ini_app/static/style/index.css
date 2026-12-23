@@ -119,7 +119,23 @@ footer a:focus-visible {
     scroll-margin-top: 11vh;
 }
 
+@media(min-width: 768px) {
+    #about,
+    #services,
+    #service-area,
+    #contact {
+        scroll-margin-top: 8rem;
+    }
+}
+
 @media(min-width: 1200px) {
+    #about,
+    #services,
+    #service-area,
+    #contact {
+        scroll-margin-top: 8.5rem;
+    }
+
     .btn {
         font-size: 1.25rem;
     }
