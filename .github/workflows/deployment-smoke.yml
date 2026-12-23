@@ -89,9 +89,9 @@ jobs:
             grep -Fq "$expected" "$APP_STATE_DIR/response.html"
           }
           check_route / '<title>INI Services</title>'
-          grep -Fq '<link rel="canonical" href="https://www.iniservices.com/">' "$APP_STATE_DIR/response.html"
+          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$APP_STATE_DIR/response.html")" = 1
           check_route /gallery '<title>INI Gallery</title>'
-          grep -Fq '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$APP_STATE_DIR/response.html"
+          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$APP_STATE_DIR/response.html")" = 1
           grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$APP_STATE_DIR/response.html"
           grep -Fq '/static/img/gallery/09-closet-shelves.webp' "$APP_STATE_DIR/response.html"
           gallery_redirect="$(curl --fail --silent --show-error --max-time 5 \
@@ -102,14 +102,21 @@ jobs:
             -D "$APP_STATE_DIR/robots.hdrs" --output "$APP_STATE_DIR/robots.txt" \
             --write-out '%{http_code}' "$base_url/robots.txt")"
           test "$robots_status" = 200
-          grep -iFq 'content-type: text/plain' "$APP_STATE_DIR/robots.hdrs"
-          grep -Fxq 'User-agent: *' "$APP_STATE_DIR/robots.txt"
-          grep -Fxq 'Disallow: /' "$APP_STATE_DIR/robots.txt"
-          if grep -iFq 'sitemap:' "$APP_STATE_DIR/robots.txt" || grep -iFq 'allow:' "$APP_STATE_DIR/robots.txt"; then
+          grep -iEq '^content-type:[[:space:]]*text/plain' "$APP_STATE_DIR/robots.hdrs"
+          if grep -iEq '^(allow|sitemap):' "$APP_STATE_DIR/robots.txt"; then
             echo 'Unexpected Allow/Sitemap directive in non-production robots.txt' >&2
             exit 1
           fi
-          test "$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' "$base_url/sitemap.xml")" = 404
+          python3 - "$APP_STATE_DIR/robots.txt" <<'PY'
+          import pathlib, sys
+          actual = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          assert actual == "User-agent: *\nDisallow: /\n", f"Unexpected non-prod robots.txt:\n{actual!r}"
+          PY
+          test "$(curl --silent --show-error --max-time 5 --output "$APP_STATE_DIR/sitemap.xml" --write-out '%{http_code}' "$base_url/sitemap.xml")" = 404
+          if grep -Fq '<urlset' "$APP_STATE_DIR/sitemap.xml"; then
+            echo 'Non-production standalone compose must not publish sitemap XML' >&2
+            exit 1
+          fi
           admin_redirect="$(curl --fail --silent --show-error --max-time 5 \
             --output /dev/null --write-out '%{http_code} %{redirect_url}' "$base_url/admin/")"
           test "$admin_redirect" = "302 $base_url/admin/login/?next=/admin/"
@@ -317,7 +324,7 @@ jobs:
 
           body="$RUNNER_TEMP/body" hdrs="$RUNNER_TEMP/hdrs"
           assert_no_x_robots() {
-            if grep -iFq 'x-robots-tag:' "$hdrs"; then
+            if grep -iEq '^x-robots-tag:' "$hdrs"; then
               echo 'Unexpected X-Robots-Tag header on production response' >&2
               exit 1
             fi
@@ -336,7 +343,7 @@ jobs:
           test "$(curl_proxy -fsS --cacert "$ca_cert" -o /dev/null -w '%{http_code} %{redirect_url}' 'https://www.prod.localhost/gallery/?utm_source=smoke&page=2')" = '301 https://www.prod.localhost/gallery?utm_source=smoke&page=2'
 
           curl_proxy -fsS --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/robots.txt -o "$body"
-          grep -iFq 'content-type: text/plain' "$hdrs"
+          grep -iEq '^content-type:[[:space:]]*text/plain' "$hdrs"
           assert_no_x_robots
           python3 - "$body" <<'PY'
           import pathlib, sys
@@ -351,7 +358,7 @@ jobs:
           PY
 
           curl_proxy -fsS --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/sitemap.xml -o "$body"
-          grep -iFq 'content-type: application/xml' "$hdrs"
+          grep -iEq '^content-type:[[:space:]]*application/xml' "$hdrs"
           assert_no_x_robots
           python3 - "$body" <<'PY'
           import pathlib, sys, xml.etree.ElementTree as ET
@@ -388,29 +395,34 @@ jobs:
           # Staging auth, noindex, SEO non-publication, gallery/admin/static routes, and isolated contact submission.
           for route in / /gallery /gallery/ /robots.txt /sitemap.xml /admin/ /static/style/index.css /static/img/gallery/01-powerwash-exterior.webp /send_mail; do
             test "$(curl_proxy -sS --cacert "$ca_cert" -D "$hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost$route")" = 401
-            grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+            grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           done
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/ -o "$body"
           grep -Fq '<title>INI Services</title>' "$body"
           test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$body")" = 1
-          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/gallery -o "$body"
           grep -Fq '<title>INI Gallery</title>' "$body"
           test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$body")" = 1
           grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
-          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
-          test "$(curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" -o /dev/null -w '%{http_code} %{redirect_url}' 'https://staging.localhost/gallery/?ref=staging')" = '301 https://staging.localhost/gallery?ref=staging'
-          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
+          test "$(curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" -o /dev/null -w '%{http_code}' 'https://staging.localhost/gallery/?ref=staging')" = 301
+          grep -iEq '^location:[[:space:]]*/gallery\?ref=staging[[:space:]]*$' "$hdrs"
+          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/robots.txt -o "$body"
-          grep -iFq 'content-type: text/plain' "$hdrs"
-          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          grep -iEq '^content-type:[[:space:]]*text/plain' "$hdrs"
+          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
+          if grep -iEq '^(allow|sitemap):' "$body"; then
+            echo 'Unexpected Allow/Sitemap directive in staging robots.txt' >&2
+            exit 1
+          fi
           python3 - "$body" <<'PY'
           import pathlib, sys
           actual = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
           assert actual == "User-agent: *\nDisallow: /\n", f"Unexpected staging robots.txt:\n{actual!r}"
           PY
           test "$(curl_proxy -sS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" -o "$body" -w '%{http_code}' https://staging.localhost/sitemap.xml)" = 404
-          grep -iFq 'x-robots-tag: noindex, nofollow' "$hdrs"
+          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
           if grep -Fq '<urlset' "$body"; then
             echo 'Staging must not publish sitemap XML' >&2
             exit 1
@@ -603,8 +615,13 @@ jobs:
             printf '%s\n' "${repo_digest#*@}"
           }
 
+          # Version A simulates a pre-2.1.0 legacy image without ALLOW_INDEXING (and without
+          # the ALLOW_INDEXING-dependent robots.txt/sitemap.xml routes) to exercise ini-deploy.sh
+          # preflight and rollback compatibility on both prod and staging.
           digest_a="$(build_and_push va <<'DOCKER'
           FROM ini-ci-base:latest
+          RUN python3 -c 'import pathlib; s = pathlib.Path("/app/ini_services/settings.py"); st = s.read_text(); assert "ALLOW_INDEXING =" in st; s.write_text("\n".join(l for l in st.splitlines() if not l.startswith("ALLOW_INDEXING =")) + "\n"); u = pathlib.Path("/app/ini_services/urls.py"); ut = u.read_text(); assert "robots_txt" in ut and "sitemap_xml" in ut; u.write_text("\n".join(l for l in ut.splitlines() if "robots_txt" not in l and "sitemap_xml" not in l) + "\n")' \
+              && DJANGO_SECRET_KEY=legacy-build-check python3 -c 'import ini_services.settings as s; assert not hasattr(s, "ALLOW_INDEXING")'
           LABEL org.ini.ci.version="A"
           DOCKER
           )"
@@ -754,6 +771,10 @@ jobs:
           run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} rollback-a"
           cid_staging="$(docker ps -q --filter label=com.docker.compose.project=ini-staging --filter label=com.docker.compose.service=web)"
           test "$(docker inspect --format '{{.Image}}' "$cid_staging")" = "$id_a"
+          for legacy_route in /robots.txt /sitemap.xml; do
+            test "$(curl_proxy -sS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$RUNNER_TEMP/legacy.hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost${legacy_route}")" = 404
+            grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$RUNNER_TEMP/legacy.hdrs"
+          done
           grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=1" "$base/staging/current/metadata"
           python3 - "$base/staging/state/db.sqlite3" <<'PY'
           import sqlite3, sys
