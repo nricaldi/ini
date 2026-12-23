@@ -27,11 +27,6 @@ main h1 {
     line-height: 1.65;
 }
 
-.gallery-intro a {
-    color: var(--red);
-    font-weight: 700;
-}
-
 .img-grid {
     width: 85%;
     max-width: 1500px;
@@ -96,20 +91,11 @@ main h1 {
 }
 
 .gallery-cta-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 1rem;
     margin-top: 1.5rem;
 }
 
 .gallery-services-link {
     margin-top: 1.25rem;
-}
-
-.gallery-services-link a {
-    color: var(--red);
-    font-weight: 700;
 }
 
 @media(min-width: 768px) {

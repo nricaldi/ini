@@ -10,12 +10,8 @@ from django.utils.safestring import SafeString, mark_safe
 
 SITEMAP_ROUTE_NAMES = ("home", "gallery")
 
-BUSINESS_NAME = "INI Services"
 BUSINESS_PHONE_E164 = "+17035829734"
 BUSINESS_EMAIL = "ini1services@gmail.com"
-BUSINESS_CITY = "Gainesville"
-BUSINESS_REGION = "VA"
-BUSINESS_COUNTRY = "US"
 
 HOME_SERVICE_CATEGORIES = (
     (
@@ -71,19 +67,15 @@ def canonical_url_for(route_name: str) -> str:
     return f"{origin}{path}"
 
 
-def canonical_static_url(asset_path: str) -> str:
-    """Return the fixed production canonical URL for a static asset."""
+def serialize_json_ld(payload: dict) -> SafeString:
+    """Safely serialize a JSON-LD dict for embedding inside a <script> tag."""
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return mark_safe(raw.translate(_JSON_LD_ESCAPES))
+
+
+def render_home_json_ld() -> SafeString:
+    """Build and safely serialize verified Organization and Service JSON-LD for the homepage."""
     origin = settings.CANONICAL_ORIGIN.rstrip("/")
-    path = static(asset_path)
-    if not path.startswith("/") or path.startswith("//"):
-        raise ValueError(
-            f"Expected single leading slash for static asset {asset_path!r}, got {path!r}"
-        )
-    return f"{origin}{path}"
-
-
-def build_home_structured_data() -> dict:
-    """Build verified Organization and Service JSON-LD graph for the homepage."""
     home_url = canonical_url_for("home")
     organization_id = f"{home_url}#organization"
     service_id = f"{home_url}#handyman-service"
@@ -92,78 +84,69 @@ def build_home_structured_data() -> dict:
         {"@type": "City", "name": "Washington, DC"},
     ]
 
-    return {
-        "@context": "https://schema.org",
-        "@graph": [
-            {
-                "@type": "Organization",
-                "@id": organization_id,
-                "name": BUSINESS_NAME,
-                "url": home_url,
-                "logo": canonical_static_url("img/logo-gray.svg"),
-                "telephone": BUSINESS_PHONE_E164,
-                "email": BUSINESS_EMAIL,
-                "description": (
-                    "INI Services is a Gainesville, Virginia based general handyman team "
-                    "serving Northern Virginia and Washington, DC with 20+ years of experience "
-                    "and 2,000+ completed projects."
-                ),
-                "address": {
-                    "@type": "PostalAddress",
-                    "addressLocality": BUSINESS_CITY,
-                    "addressRegion": BUSINESS_REGION,
-                    "addressCountry": BUSINESS_COUNTRY,
-                },
-                "areaServed": area_served,
-                "contactPoint": {
-                    "@type": "ContactPoint",
-                    "contactType": "customer service",
+    return serialize_json_ld(
+        {
+            "@context": "https://schema.org",
+            "@graph": [
+                {
+                    "@type": "Organization",
+                    "@id": organization_id,
+                    "name": "INI Services",
+                    "url": home_url,
+                    "logo": f"{origin}{static('img/logo-gray.svg')}",
                     "telephone": BUSINESS_PHONE_E164,
                     "email": BUSINESS_EMAIL,
+                    "description": (
+                        "INI Services is a Gainesville, Virginia based general handyman team "
+                        "serving Northern Virginia and Washington, DC with 20+ years of experience "
+                        "and 2,000+ completed projects."
+                    ),
+                    "address": {
+                        "@type": "PostalAddress",
+                        "addressLocality": "Gainesville",
+                        "addressRegion": "VA",
+                        "addressCountry": "US",
+                    },
+                    "areaServed": area_served,
+                    "contactPoint": {
+                        "@type": "ContactPoint",
+                        "contactType": "customer service",
+                        "telephone": BUSINESS_PHONE_E164,
+                        "email": BUSINESS_EMAIL,
+                    },
                 },
-            },
-            {
-                "@type": "Service",
-                "@id": service_id,
-                "name": "Handyman Services",
-                "serviceType": "General handyman services",
-                "url": f"{home_url}#services",
-                "provider": {"@id": organization_id},
-                "description": (
-                    "General handyman repairs and home improvements from installing video "
-                    "doorbells to building decks across interior, kitchen, bedroom, exterior, "
-                    "plumbing, bathroom, and electrical categories, with free quotes."
-                ),
-                "areaServed": area_served,
-                "hasOfferCatalog": {
-                    "@type": "OfferCatalog",
-                    "name": "Handyman Service Categories",
-                    "itemListElement": [
-                        {
-                            "@type": "Offer",
-                            "itemOffered": {
-                                "@type": "Service",
-                                "name": name,
-                                "description": description,
-                            },
-                        }
-                        for name, description in HOME_SERVICE_CATEGORIES
-                    ],
+                {
+                    "@type": "Service",
+                    "@id": service_id,
+                    "name": "Handyman Services",
+                    "serviceType": "General handyman services",
+                    "url": f"{home_url}#services",
+                    "provider": {"@id": organization_id},
+                    "description": (
+                        "General handyman repairs and home improvements from installing video "
+                        "doorbells to building decks across interior, kitchen, bedroom, exterior, "
+                        "plumbing, bathroom, and electrical categories, with free quotes."
+                    ),
+                    "areaServed": area_served,
+                    "hasOfferCatalog": {
+                        "@type": "OfferCatalog",
+                        "name": "Handyman Service Categories",
+                        "itemListElement": [
+                            {
+                                "@type": "Offer",
+                                "itemOffered": {
+                                    "@type": "Service",
+                                    "name": name,
+                                    "description": description,
+                                },
+                            }
+                            for name, description in HOME_SERVICE_CATEGORIES
+                        ],
+                    },
                 },
-            },
-        ],
-    }
-
-
-def serialize_json_ld(payload: dict) -> SafeString:
-    """Safely serialize a JSON-LD dict for embedding inside a <script> tag."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return mark_safe(raw.translate(_JSON_LD_ESCAPES))
-
-
-def render_home_json_ld() -> SafeString:
-    """Return safely serialized JSON-LD for the homepage."""
-    return serialize_json_ld(build_home_structured_data())
+            ],
+        }
+    )
 
 
 def get_sitemap_urls() -> tuple[str, ...]:

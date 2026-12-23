@@ -353,7 +353,9 @@ nav {
     color: var(--dark-gray);
 }
 
-.hero-actions {
+.hero-actions,
+.service-area-actions,
+.gallery-cta-actions {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
@@ -665,7 +667,9 @@ nav {
     line-height: 1.6;
 }
 
-.services-gallery-link a {
+.services-gallery-link a,
+.gallery-intro a,
+.gallery-services-link a {
     color: var(--red);
     font-weight: 700;
 }
@@ -695,10 +699,6 @@ nav {
     width: 95%;
     margin: 0 auto;
     font-size: .85rem;
-}
-
-.info {
-    display: none;
 }
 
 .more-info ul {
@@ -745,12 +745,7 @@ nav {
     }
     
     .service {
-        min-height: 270px;
-        height: 100%;
-        background: var(--dark-gray);
-        color: var(--light-gray);
         padding: 2rem 1rem;
-        text-align: center;
     }
     
     .service h3 {
@@ -1359,14 +1354,6 @@ nav {
     margin: 1.75rem auto 0;
     line-height: 1.6;
     font-style: italic;
-}
-
-.service-area-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 1rem;
-    margin-top: 1.75rem;
 }
 
 @media(min-width: 768px) {
