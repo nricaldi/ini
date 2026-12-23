@@ -17,7 +17,12 @@ from .contact import (
 from .forms import ContactForm
 from .gallery import GALLERY_IMAGES
 from .models import ContactSubmission, Testimonial
-from .seo import canonical_url_for, render_robots_txt, render_sitemap_xml
+from .seo import (
+    canonical_url_for,
+    render_home_json_ld,
+    render_robots_txt,
+    render_sitemap_xml,
+)
 
 # Create your views here.
 def index(request): 
@@ -37,6 +42,7 @@ def index(request):
         "last_three": last_three,
         "contact_email_disabled": settings.DISABLE_CONTACT_EMAIL,
         "canonical_url": canonical_url_for("home"),
+        "home_json_ld": render_home_json_ld(),
     }
 
     return render(request, "index.html", context)
