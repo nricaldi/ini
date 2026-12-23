@@ -568,16 +568,20 @@ wait_container() {
             actual_image_id=$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)
             if [[ $actual_image_id == "$target_image_id" ]]; then
                 if compose exec -T web python - "$health_host" <<'PY'
-import os, re, sqlite3, sys, urllib.request
+import os, sqlite3, sys, urllib.request
 from contextlib import closing
 
+HOME_TITLES = (
+    "<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>",
+    "<title>INI Services</title>",
+)
 req = urllib.request.Request(
     "http://127.0.0.1:8000/",
     headers={"Host": sys.argv[1], "X-Forwarded-Proto": "https"},
 )
 with urllib.request.urlopen(req, timeout=2) as resp:
     body = resp.read().decode("utf-8", errors="replace")
-    assert resp.status == 200 and re.search(r"<title>[^<]*INI Services[^<]*</title>", body)
+    assert resp.status == 200 and any(title in body for title in HOME_TITLES)
 
 db_path = os.environ.get("DJANGO_DB_PATH", "/state/db.sqlite3")
 with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
@@ -606,7 +610,7 @@ if [[ $skip_tls != 1 ]]; then
     if [[ $env_name == prod ]]; then
         curl --fail --retry 15 --retry-all-errors --retry-max-time 30 \
             "${curl_args[@]}" -D "$probe_hdrs" "https://${health_host}/" -o "$probe_body"
-        grep -Eq '<title>[^<]*INI Services[^<]*</title>' "$probe_body"
+        grep -Eq '<title>(Gainesville, VA and Northern Virginia Handyman \| INI Services|INI Services)</title>' "$probe_body"
         if grep -iFq 'x-robots-tag:' "$probe_hdrs"; then
             echo "Unexpected X-Robots-Tag header on production response." >&2
             exit 1
@@ -634,7 +638,7 @@ PY
                 "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \
                 -o "$probe_body" -w '%{http_code}' "https://${health_host}/")
             test "$status" = 200
-            grep -Eq '<title>[^<]*INI Services[^<]*</title>' "$probe_body"
+            grep -Eq '<title>(Gainesville, VA and Northern Virginia Handyman \| INI Services|INI Services)</title>' "$probe_body"
             grep -iFq 'x-robots-tag: noindex, nofollow' "$probe_hdrs"
 
             status=$(curl --fail "${curl_args[@]}" -K "$probe_auth" -D "$probe_hdrs" \

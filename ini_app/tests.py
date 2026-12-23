@@ -142,7 +142,7 @@ class SiteFlowsTests(TestCase):
         self.assertEqual(list(response.context['all_images']), list(GALLERY_IMAGES))
 
         html = response.content.decode()
-        self.assertEqual(html.count('<div class="wrapper">'), 9)
+        self.assertEqual(html.count('<div class="wrapper" tabindex="0">'), 9)
         self.assertNotIn('/media/', html)
         self.assertNotIn('amazonaws', html)
         self.assertNotIn(self.legacy_image.name, html)

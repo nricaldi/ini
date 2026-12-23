@@ -111,17 +111,6 @@ main h1 {
     main{
         padding-top: max(15vh, var(--header-offset, 8rem));
     }
-
-    .wrapper {
-        box-sizing: initial;
-        padding: 0;
-        background: none;
-    }
-    .wrapper img {
-        margin: 0;
-        height: 100%;
-        width: 100%;
-    }
 }
 
 @media(min-width: 1200px) {
@@ -142,9 +131,23 @@ main h1 {
 /***************** Overlay Effect  *****************/
 
 
-@media(min-width: 768px){
+@media(min-width: 768px) and (hover: hover) and (pointer: fine) {
     .wrapper {
         position: relative;
+        box-sizing: initial;
+        padding: 0;
+        background: none;
+    }
+
+    .wrapper img {
+        margin: 0;
+        height: 100%;
+        width: 100%;
+    }
+
+    .wrapper:focus-visible {
+        outline: 3px solid var(--red);
+        outline-offset: 2px;
     }
 
     .overlay {
@@ -165,6 +168,8 @@ main h1 {
     }
 
     .wrapper:hover .overlay,
+    .wrapper:focus .overlay,
+    .wrapper:focus-within .overlay,
     .overlay:hover {
         opacity: 1;
     }
