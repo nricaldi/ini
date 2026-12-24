@@ -52,6 +52,11 @@ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
 cd /srv/ini/proxy && docker compose --project-name ini-proxy --env-file /srv/ini/proxy/.env up -d
 ```
 
+When updating `deploy/proxy/compose.yaml` or `Caddyfile` on an existing host
+(routine app deploys do not touch `/srv/ini/proxy/`), apply any required
+firewall changes (such as allowing UDP `443`), copy the updated files into
+`/srv/ini/proxy/`, and rerun the `docker compose ... up -d` command above.
+
 ## Deploying and resource retention
 
 Routine deployments run automatically from
