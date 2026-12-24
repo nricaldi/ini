@@ -11,6 +11,7 @@ services:
     ports:
       - '80:80'
       - '443:443'
+      - '443:443/udp'
     environment:
       PROD_CANONICAL_HOST: ${PROD_CANONICAL_HOST:?Set PROD_CANONICAL_HOST}
       PROD_REDIRECT_HOST: ${PROD_REDIRECT_HOST:?Set PROD_REDIRECT_HOST}
