@@ -193,10 +193,12 @@ sudo useradd --system --create-home --shell /bin/sh ini-deploy-prod
 
 ### 2. Root-owned scripts, wrappers, and host-managed Compose files
 
-Install `deploy/ini-deploy.sh` and host-managed Compose files as `root:root`
-(re-run these `install` commands whenever `compose*.yaml` or `deploy/ini-deploy.sh`
-changes in the repo—for example, before deploying releases that add Compose
-environment wiring such as `DJANGO_ALLOW_INDEXING`):
+Install `deploy/ini-deploy.sh` and host-managed Compose files as `root:root`.
+Ordinary app updates (templates, copy, CSS, views, gallery, Django code) are
+baked into the GHCR Docker image and deploy automatically with no manual SSH;
+only re-run these `install` commands on the rare occasion `compose*.yaml`
+(e.g., container env vars like `DJANGO_ALLOW_INDEXING`) or `deploy/ini-deploy.sh`
+itself changes:
 
 ```sh
 sudo install -d -m 0755 -o root -g root /srv/ini/compose
@@ -204,6 +206,13 @@ sudo install -m 0644 -o root -g root \
   compose.yaml compose.prod.yaml compose.staging.yaml /srv/ini/compose/
 sudo install -m 0755 -o root -g root deploy/ini-deploy.sh /usr/local/sbin/ini-deploy
 ```
+
+If a prior deploy started a newer staging container while `/srv/ini/staging/current`
+stayed on an older release (e.g., because an outdated `/usr/local/sbin/ini-deploy`
+failed verification), simply install the updated files above and trigger a normal
+staging deploy (`master` push or `workflow_dispatch`). `ini-deploy` preserves
+`db.sqlite3` and existing leads in place while reconciling `current` with the
+running container—do **not** restore an older database backup.
 
 Create minimal root-owned wrappers so each SSH account can only deploy its own
 environment and passes `SSH_ORIGINAL_COMMAND` verbatim without shell expansion:
@@ -533,9 +542,7 @@ Configure the following rules under **Settings -> Rules -> Rulesets** (and
      deployment and release commit on `master` corresponds to a single linear
      commit.
    - Require status checks to pass before merging:
-     - `compose-smoke`
-     - `shared-proxy-smoke`
-     - `image-deploy-smoke`
+     - `smoke`
 2. **Bare SemVer tag rulesets**:
    - GitHub tag rulesets use `fnmatch` glob syntax (where `+` is literal, unlike
      the workflow's `on.push.tags` GitHub Actions tag filter pattern

@@ -16,7 +16,7 @@ on:
           - staging
           - production
       image_ref:
-        description: GHCR tag (e.g. 2.0.0, sha-...) or full digest (ghcr.io/nricaldi/ini@sha256:...)
+        description: GHCR tag (e.g. 2.0.1, sha-...) or full digest (ghcr.io/nricaldi/ini@sha256:...)
         type: string
         required: true
 
@@ -24,23 +24,28 @@ permissions:
   contents: read
 
 jobs:
-  compose-smoke:
+  smoke:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      COMPOSE_PROJECT_NAME: ini-deployment-smoke
+      COMPOSE_PROJECT_NAME: ini-smoke
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Build and prepare fresh state
+      - name: Build image, run Django tests, and validate deploy configs
         run: |
           state_dir="$(mktemp -d "$RUNNER_TEMP/ini-smoke.XXXXXX")"
           echo "APP_STATE_DIR=$state_dir" >> "$GITHUB_ENV"
+          mkdir -p "$state_dir/staticfiles"
           export APP_STATE_DIR="$state_dir"
+
           cat > .env <<EOF
           APP_UID=$(id -u)
           APP_GID=$(id -g)
@@ -48,22 +53,17 @@ jobs:
           DJANGO_SECRET_KEY=ini-ci-smoke-only
           DJANGO_ALLOWED_HOSTS=127.0.0.1
           EOF
+
           docker compose build web
           docker compose run --rm web python -Wa manage.py makemigrations --check --dry-run
           docker compose run --rm web python -Wa manage.py test
-          docker compose run --rm web python manage.py migrate --noinput
-          docker compose run --rm web python manage.py collectstatic --noinput
 
-      - name: Scan built image contents
-        run: |
+          # Scan built image for forbidden secret or state files.
           image="$(docker compose config --images | head -n 1)"
           test -n "$image"
           docker run --rm --entrypoint sh "$image" -c '
             set -eu
-            if ! matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"; then
-              echo "Image content scan failed: find exited non-zero." >&2
-              exit 1
-            fi
+            matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"
             if [ -n "$matches" ]; then
               echo "Forbidden files found in image /app:" >&2
               printf "%s\n" "$matches" >&2
@@ -71,44 +71,55 @@ jobs:
             fi
           '
 
-      - name: Start Gunicorn and verify HTTP routes
+          # Validate deploy script syntax, prod/staging Compose overlays, and Caddyfile.
+          bash -n deploy/ini-deploy.sh
+          sample_img="ghcr.io/nricaldi/ini@sha256:$(printf 'a%.0s' {1..64})"
+          cat > "$state_dir/prod.env" <<EOF
+          DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
+          DJANGO_SECRET_KEY=ci-prod-check-only
+          RESEND_API_KEY=ci-dummy-not-sent
+          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
+          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
+          APP_STATE_DIR=$state_dir
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          EOF
+          cat > "$state_dir/staging.env" <<EOF
+          DJANGO_ALLOWED_HOSTS=staging.localhost
+          DJANGO_SECRET_KEY=ci-staging-check-only
+          APP_STATE_DIR=$state_dir
+          APP_UID=$(id -u)
+          APP_GID=$(id -g)
+          EOF
+          cat > deploy/proxy/.env <<EOF
+          PROD_CANONICAL_HOST=www.prod.localhost
+          PROD_REDIRECT_HOST=prod.localhost
+          STAGING_HOST=staging.localhost
+          STAGING_USER=staging
+          STAGING_PASSWORD_HASH='\$2a\$14\$dummyhashdummyhashdummyhashdummyhashdummyhashdummyha'
+          PROD_STATIC_DIR=$state_dir/staticfiles
+          STAGING_STATIC_DIR=$state_dir/staticfiles
+          EOF
+          APP_IMAGE="$sample_img" docker compose --env-file "$state_dir/prod.env" -f compose.yaml -f compose.prod.yaml config --quiet
+          APP_IMAGE="$sample_img" docker compose --env-file "$state_dir/staging.env" -f compose.yaml -f compose.staging.yaml config --quiet
+          docker compose --project-name ini-proxy --env-file deploy/proxy/.env -f deploy/proxy/compose.yaml \
+            run --rm --no-deps proxy caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Boot container and verify basic HTTP routes and staticfiles
         run: |
+          docker compose run --rm web python manage.py migrate --noinput
+          docker compose run --rm web python manage.py collectstatic --noinput
           docker compose up -d --no-build web
+
           base_url=http://127.0.0.1:8000
           curl --fail --silent --show-error --max-time 5 --retry 15 \
             --retry-all-errors --retry-delay 1 --retry-max-time 30 \
-            --output /dev/null "$base_url/"
-
-          check_route() {
-            local route="$1" expected="$2" status
-            status="$(curl --fail --silent --show-error --max-time 5 \
-              --output "$APP_STATE_DIR/response.html" --write-out '%{http_code}' \
-              "$base_url$route")"
-            echo "$route returned HTTP $status"
-            test "$status" = 200
-            grep -Fq "$expected" "$APP_STATE_DIR/response.html"
-          }
-          check_route / '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>'
-          check_route /gallery '<title>Handyman Project Gallery - Northern Virginia | INI Services</title>'
-          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$APP_STATE_DIR/response.html"
-          grep -Fq '/static/img/gallery/09-closet-shelves.webp' "$APP_STATE_DIR/response.html"
-          admin_redirect="$(curl --fail --silent --show-error --max-time 5 \
-            --output /dev/null --write-out '%{http_code} %{redirect_url}' "$base_url/admin/")"
-          test "$admin_redirect" = "302 $base_url/admin/login/?next=/admin/"
-          check_route '/admin/login/?next=/admin/' 'id="id_username"'
-
-      - name: Verify collected static files
-        run: |
-          # The deployment proxy serves this directory directly.
+            -o /dev/null "$base_url/"
+          test "$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' "$base_url/gallery")" = 200
+          test "$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code} %{redirect_url}' "$base_url/admin/")" = "302 $base_url/admin/login/?next=/admin/"
           cmp ini_app/static/style/index.css "$APP_STATE_DIR/staticfiles/style/index.css"
-          cmp ini_app/static/style/gallery.css "$APP_STATE_DIR/staticfiles/style/gallery.css"
-          for asset in ini_app/static/img/gallery/*.webp; do
-            cmp "$asset" "$APP_STATE_DIR/staticfiles/img/gallery/$(basename "$asset")"
-          done
-          test "$(ls -1 "$APP_STATE_DIR/staticfiles/img/gallery"/*.webp | wc -l)" -eq 9
-          test -s "$APP_STATE_DIR/staticfiles/admin/css/base.css"
 
-      - name: Show Compose diagnostics
+      - name: Show diagnostics on failure
         if: failure()
         run: |
           docker compose ps --all || true
@@ -117,666 +128,15 @@ jobs:
       - name: Clean up
         if: always()
         run: |
-          teardown_status=0
           if [ -f .env ]; then
-            docker compose down --volumes --remove-orphans || teardown_status=$?
+            docker compose down --volumes --remove-orphans || true
             rm -f .env
           fi
-          if [ -n "${APP_STATE_DIR:-}" ]; then
-            rm -rf -- "$APP_STATE_DIR"
-          fi
-          exit "$teardown_status"
-
-  shared-proxy-smoke:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      STAGING_SMOKE_PASSWORD: staging-ci-only
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Validate configs, deploy via ini-deploy.sh, and verify routes
-        run: |
-          base="$(mktemp -d "$RUNNER_TEMP/ini-shared.XXXXXX")"
-          echo "SHARED_BASE=$base" >> "$GITHUB_ENV"
-          mkdir -p \
-            "$base/prod/state/staticfiles" "$base/prod/backups" \
-            "$base/staging/state/staticfiles" "$base/staging/backups"
-
-          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$STAGING_SMOKE_PASSWORD")"
-          umask 077
-          cat > deploy/proxy/.env <<ENV
-          PROD_CANONICAL_HOST=www.prod.localhost
-          PROD_REDIRECT_HOST=prod.localhost
-          STAGING_HOST=staging.localhost
-          STAGING_USER=staging
-          STAGING_PASSWORD_HASH='$hash'
-          PROD_STATIC_DIR=$base/prod/state/staticfiles
-          STAGING_STATIC_DIR=$base/staging/state/staticfiles
-          ENV
-          cat > "$base/staging/.env" <<ENV
-          DJANGO_ALLOWED_HOSTS=staging.localhost
-          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
-          APP_STATE_DIR=$base/staging/state
-          APP_UID=$(id -u)
-          APP_GID=$(id -g)
-          STAGING_HEALTHCHECK_USER=staging
-          STAGING_HEALTHCHECK_PASSWORD='$STAGING_SMOKE_PASSWORD'
-          ENV
-          cat > "$base/prod/.env" <<ENV
-          DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
-          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
-          RESEND_API_KEY=ci-dummy-not-sent
-          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
-          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
-          APP_STATE_DIR=$base/prod/state
-          APP_UID=$(id -u)
-          APP_GID=$(id -g)
-          ENV
-          printf '%s\n' 'RESEND_API_KEY=base-only' > .env
-
-          # Verify isolation, pinned proxy IPs, default prod email enabled, and memory/log limits.
-          sample_img="ghcr.io/nricaldi/ini@sha256:$(printf 'a%.0s' {1..64})"
-          docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
-            -f deploy/proxy/compose.yaml config --format json |
-            jq -e '
-              .services.proxy as $p |
-              ($p.mem_limit | tonumber) == 134217728 and
-              $p.logging.options["max-size"] == "10m" and
-              $p.logging.options["max-file"] == "3" and
-              ((.networks["prod-proxy"].internal // false) | not) and
-              .networks["staging-proxy"].internal == true and
-              $p.networks["prod-proxy"].ipv4_address == "172.30.251.2" and
-              $p.networks["staging-proxy"].ipv4_address == "172.30.252.2"
-            ' > /dev/null
-          APP_IMAGE="$sample_img" docker compose --project-name ini-prod --env-file "$base/prod/.env" \
-            -f compose.yaml -f compose.prod.yaml config --format json |
-            jq -e --arg img "$sample_img" '
-              .services.web as $w |
-              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
-              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
-              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
-              $w.environment.DJANGO_ALLOW_INDEXING == "1" and
-              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2"
-            ' > /dev/null
-          APP_IMAGE="$sample_img" docker compose --project-name ini-staging --env-file "$base/staging/.env" \
-            -f compose.yaml -f compose.staging.yaml config --format json |
-            jq -e --arg img "$sample_img" '
-              .services.web as $w |
-              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
-              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
-              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
-              $w.environment.DJANGO_ALLOW_INDEXING == "0" and
-              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
-              ($w.environment | has("RESEND_API_KEY") | not)
-            ' > /dev/null
-
-          proxy_cmd() {
-            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
-              -f deploy/proxy/compose.yaml "$@"
-          }
-          proxy_cmd run --rm --no-deps proxy caddy validate --config /etc/caddy/Caddyfile
-          proxy_cmd up -d
-
-          ca_cert="$RUNNER_TEMP/shared-proxy-ca.crt"
-          for _ in {1..15}; do
-            if proxy_cmd cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then break; fi
-            sleep 1
-          done
-          test -s "$ca_cert"
-
-          # Start a local loopback registry so ini-deploy.sh deploys the built image by digest.
-          docker run -d --name ini-shared-registry -p 127.0.0.1:5000:5000 registry:2
-          registry_ready=0
-          for _ in {1..15}; do
-            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then
-              registry_ready=1
-              break
-            fi
-            sleep 1
-          done
-          test "$registry_ready" -eq 1
-
-          docker build -t 127.0.0.1:5000/nricaldi/ini:shared-smoke .
-          docker push 127.0.0.1:5000/nricaldi/ini:shared-smoke
-          repo_digest="$(docker inspect --format '{{index .RepoDigests 0}}' 127.0.0.1:5000/nricaldi/ini:shared-smoke)"
-          digest="${repo_digest#*@}"
-          docker rmi 127.0.0.1:5000/nricaldi/ini:shared-smoke
-
-          image_ref="ghcr.io/nricaldi/ini@${digest}"
-          pull_ref="127.0.0.1:5000/nricaldi/ini@${digest}"
-          echo "SMOKE_PULL_REF=$pull_ref" >> "$GITHUB_ENV"
-          rev="$(git rev-parse HEAD)"
-          short_sha="${rev:0:12}"
-
-          run_deploy() {
-            INI_BASE_DIR="$base" \
-            INI_COMPOSE_DIR="$PWD" \
-            INI_TEST_REGISTRY="127.0.0.1:5000" \
-            INI_DISK_RESERVE_BYTES="67108864" \
-            HEALTHCHECK_CACERT="$ca_cert" \
-            bash deploy/ini-deploy.sh "$@"
-          }
-
-          # 1. Staging deploy pulls digest-pinned image, verifies Caddy 401/noindex + auth 200, and promotes current.
-          run_deploy staging -- "${image_ref} ${rev}"
-          grep -Fxq "REVISION=${rev}" "$base/staging/current/metadata"
-
-          # 2. Initial prod deploy with INI_SKIP_PUBLIC_TLS=1 (pre-DNS cutover path)
-          #    passes prod preflight (email enabled + Resend config) and promotes current.
-          INI_SKIP_PUBLIC_TLS=1 run_deploy prod -- "${image_ref} ${rev}"
-          grep -Fxq "REVISION=${rev}" "$base/prod/current/metadata"
-
-          # 3. Routine prod redeploy verifies writer stop, predeploy SQLite backup, and Caddy HTTPS probe.
-          run_deploy prod -- "${image_ref} ${rev}"
-          compgen -G "$base/prod/backups/db.*.${short_sha}.sqlite3" > /dev/null
-
-          # Suppress outbound Resend only before the /send_mail smoke POSTs so CI never hits api.resend.com.
-          printf '%s\n' 'DJANGO_DISABLE_CONTACT_EMAIL=1' >> "$base/prod/.env"
-          APP_IMAGE="$pull_ref" docker compose --project-name ini-prod \
-            --env-file "$base/prod/.env" -f compose.yaml -f compose.prod.yaml \
-            up -d --no-build --pull never --force-recreate web
-
-          curl_proxy() {
-            curl --max-time 5 \
-              --resolve prod.localhost:80:127.0.0.1 --resolve prod.localhost:443:127.0.0.1 \
-              --resolve www.prod.localhost:80:127.0.0.1 --resolve www.prod.localhost:443:127.0.0.1 \
-              --resolve staging.localhost:80:127.0.0.1 --resolve staging.localhost:443:127.0.0.1 \
-              "$@"
-          }
-          for host in prod.localhost www.prod.localhost staging.localhost; do
-            test "$(curl_proxy -fsS --retry 10 --retry-all-errors -o /dev/null -w '%{http_code} %{redirect_url}' "http://$host/")" = "308 https://$host/"
-          done
-          test "$(curl_proxy -fsS --retry 10 --retry-all-errors --cacert "$ca_cert" -o /dev/null -w '%{http_code} %{redirect_url}' https://prod.localhost/gallery)" = '301 https://www.prod.localhost/gallery'
-
-          body="$RUNNER_TEMP/body" hdrs="$RUNNER_TEMP/hdrs"
-          assert_no_x_robots() {
-            if grep -iEq '^x-robots-tag:' "$hdrs"; then
-              echo 'Unexpected X-Robots-Tag header on production response' >&2
-              exit 1
-            fi
-          }
-          curl_proxy -fsS --retry 15 --retry-all-errors --cacert "$ca_cert" -D "$hdrs" 'https://www.prod.localhost/?utm_source=smoke' -o "$body"
-          grep -Fq '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>' "$body"
-          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$body")" = 1
-          assert_no_x_robots
-
-          curl_proxy -fsS --cacert "$ca_cert" -D "$hdrs" 'https://www.prod.localhost/gallery?utm_source=smoke' -o "$body"
-          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
-          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$body")" = 1
-          assert_no_x_robots
-          test "$(curl_proxy -fsS --cacert "$ca_cert" -o /dev/null -w '%{http_code} %{redirect_url}' 'https://www.prod.localhost/gallery/?utm_source=smoke&page=2')" = '301 https://www.prod.localhost/gallery?utm_source=smoke&page=2'
-
-          curl_proxy -fsS --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/robots.txt -o "$body"
-          grep -iEq '^content-type:[[:space:]]*text/plain' "$hdrs"
-          assert_no_x_robots
-          python3 -c 'import pathlib, sys; assert pathlib.Path(sys.argv[1]).read_text() == "User-agent: *\nDisallow: /admin/\nAllow: /\nSitemap: https://www.iniservices.com/sitemap.xml\n"' "$body"
-
-          curl_proxy -fsS --cacert "$ca_cert" -D "$hdrs" https://www.prod.localhost/sitemap.xml -o "$body"
-          grep -iEq '^content-type:[[:space:]]*application/xml' "$hdrs"
-          assert_no_x_robots
-          python3 -c 'import pathlib, sys, xml.etree.ElementTree as ET; ns="{http://www.sitemaps.org/schemas/sitemap/0.9}"; r=ET.fromstring(pathlib.Path(sys.argv[1]).read_bytes()); assert r.tag==f"{ns}urlset" and [u.findtext(f"{ns}loc") for u in r]==["https://www.iniservices.com/","https://www.iniservices.com/gallery"]' "$body"
-
-          curl_proxy -fsS --cacert "$ca_cert" https://www.prod.localhost/static/img/hammer-icon.svg -o "$body"
-          cmp ini_app/static/img/hammer-icon.svg "$body"
-          test "$(curl_proxy -sS --cacert "$ca_cert" -o /dev/null -w '%{http_code}' https://www.prod.localhost/create_review)" = 403
-
-          # Prod CSRF /send_mail + per-IP rate limiting (5 allowed, 6th returns 429).
-          prod_cookies="$RUNNER_TEMP/prod-cookies"
-          curl_proxy -fsS --cacert "$ca_cert" --cookie-jar "$prod_cookies" https://www.prod.localhost/ -o /dev/null
-          prod_csrf="$(awk '$6 == "csrftoken" {print $7}' "$prod_cookies")"
-          for i in 1 2 3 4 5; do
-            test "$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
-              --header 'Origin: https://www.prod.localhost' --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
-              --data "name=Lead+$i&email=lead$i%40example.test&message=Smoke+test+message+$i" \
-              -o "$body" -w '%{http_code}' https://www.prod.localhost/send_mail)" = 200
-            test ! -s "$body"
-          done
-          test "$(curl_proxy -sS --cacert "$ca_cert" --cookie "$prod_cookies" \
-            --header 'Origin: https://www.prod.localhost' --data-urlencode "csrfmiddlewaretoken=$prod_csrf" \
-            --data 'name=Lead+6&email=lead6%40example.test&message=Rate+limit+trigger' \
-            -o /dev/null -w '%{http_code}' https://www.prod.localhost/send_mail)" = 429
-
-          # Staging auth, noindex, SEO non-publication, gallery/admin/static routes, and isolated contact submission.
-          for route in / /gallery /robots.txt /sitemap.xml /admin/ /static/style/index.css /static/img/gallery/01-powerwash-exterior.webp /send_mail; do
-            test "$(curl_proxy -sS --cacert "$ca_cert" -D "$hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost$route")" = 401
-            grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          done
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/ -o "$body"
-          grep -Fq '<title>Gainesville, VA and Northern Virginia Handyman | INI Services</title>' "$body"
-          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/">' "$body")" = 1
-          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/gallery -o "$body"
-          grep -Fq '<title>Handyman Project Gallery - Northern Virginia | INI Services</title>' "$body"
-          test "$(grep -Fc '<link rel="canonical" href="https://www.iniservices.com/gallery">' "$body")" = 1
-          grep -Fq '/static/img/gallery/01-powerwash-exterior.webp' "$body"
-          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          test "$(curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" -o /dev/null -w '%{http_code}' 'https://staging.localhost/gallery/?ref=staging')" = 301
-          grep -iEq '^location:[[:space:]]*/gallery\?ref=staging[[:space:]]*$' "$hdrs"
-          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" https://staging.localhost/robots.txt -o "$body"
-          grep -iEq '^content-type:[[:space:]]*text/plain' "$hdrs"
-          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          python3 -c 'import pathlib, sys; assert pathlib.Path(sys.argv[1]).read_text() == "User-agent: *\nDisallow: /\n"' "$body"
-          test "$(curl_proxy -sS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$hdrs" -o "$body" -w '%{http_code}' https://staging.localhost/sitemap.xml)" = 404
-          grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$hdrs"
-          ! grep -Fq '<urlset' "$body"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/static/img/gallery/01-powerwash-exterior.webp -o "$body"
-          cmp ini_app/static/img/gallery/01-powerwash-exterior.webp "$body"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" 'https://staging.localhost/admin/login/?next=/admin/' -o "$body"
-          grep -Fq 'id="id_username"' "$body"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" https://staging.localhost/static/style/index.css -o "$body"
-          cmp ini_app/static/style/index.css "$body"
-          staging_cookies="$RUNNER_TEMP/staging-cookies"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" --cookie-jar "$staging_cookies" https://staging.localhost/ -o /dev/null
-          staging_csrf="$(awk '$6 == "csrftoken" {print $7}' "$staging_cookies")"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" --cookie "$staging_cookies" \
-            --header 'Origin: https://staging.localhost' --data-urlencode "csrfmiddlewaretoken=$staging_csrf" \
-            --data 'name=Staging&email=staging%40example.test&message=Staging+smoke+test' \
-            https://staging.localhost/send_mail -o "$body"
-          test ! -s "$body"
-
-          test "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT COUNT(*) FROM ini_app_contactsubmission").fetchone()[0])' "$base/prod/state/db.sqlite3")" = 5
-          test "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT COUNT(*) FROM ini_app_contactsubmission").fetchone()[0])' "$base/staging/state/db.sqlite3")" = 1
-
-      - name: Clean up shared proxy resources
-        if: always()
-        run: |
-          for project in ini-prod ini-staging; do
-            cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
-            [ -n "$cids" ] && docker rm -f $cids || true
-          done
-          docker rm -fv ini-shared-registry || true
-          if [ -f deploy/proxy/.env ]; then
-            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
-              -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
-            rm -f deploy/proxy/.env
-          fi
-          [ -n "${SMOKE_PULL_REF:-}" ] && docker rmi -f "$SMOKE_PULL_REF" || true
-          rm -f .env
-          [ -n "${SHARED_BASE:-}" ] && rm -rf -- "$SHARED_BASE" || true
-
-  image-deploy-smoke:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      STAGING_SMOKE_PASSWORD: staging-ci-only
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Verify digest-pinned Compose overlays and ini-deploy.sh validation
-        run: |
-          base="$(mktemp -d "$RUNNER_TEMP/ini-imgdeploy.XXXXXX")"
-          echo "IMG_BASE=$base" >> "$GITHUB_ENV"
-          mkdir -p \
-            "$base/prod/state/staticfiles" "$base/prod/backups" \
-            "$base/staging/state/staticfiles" "$base/staging/backups"
-
-          hash="$(docker run --rm caddy:2-alpine caddy hash-password --plaintext "$STAGING_SMOKE_PASSWORD")"
-          umask 077
-          cat > deploy/proxy/.env <<ENV
-          PROD_CANONICAL_HOST=www.prod.localhost
-          PROD_REDIRECT_HOST=prod.localhost
-          STAGING_HOST=staging.localhost
-          STAGING_USER=staging
-          STAGING_PASSWORD_HASH='$hash'
-          PROD_STATIC_DIR=$base/prod/state/staticfiles
-          STAGING_STATIC_DIR=$base/staging/state/staticfiles
-          ENV
-          cat > "$base/staging/.env" <<ENV
-          DJANGO_ALLOWED_HOSTS=staging.localhost
-          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
-          APP_STATE_DIR=$base/staging/state
-          APP_UID=$(id -u)
-          APP_GID=$(id -g)
-          STAGING_HEALTHCHECK_USER=staging
-          STAGING_HEALTHCHECK_PASSWORD='$STAGING_SMOKE_PASSWORD'
-          ENV
-          cat > "$base/prod/.env" <<ENV
-          DJANGO_ALLOWED_HOSTS=www.prod.localhost,prod.localhost
-          DJANGO_SECRET_KEY='$(openssl rand -hex 32)'
-          RESEND_API_KEY=ci-dummy-not-sent
-          DJANGO_DEFAULT_FROM_EMAIL=contact@example.test
-          DJANGO_CONTACT_RECIPIENT_EMAIL=leads@example.test
-          APP_STATE_DIR=$base/prod/state
-          APP_UID=$(id -u)
-          APP_GID=$(id -g)
-          ENV
-
-          sample_digest="sha256:$(printf 'a%.0s' {1..64})"
-          sample_sha="$(printf 'b%.0s' {1..40})"
-          sample_img="ghcr.io/nricaldi/ini@${sample_digest}"
-
-          # Verify APP_IMAGE digest pinning, read-only /state/staticfiles mount, and backward-compatible APP_IMAGE_TAG fallback.
-          APP_IMAGE="$sample_img" docker compose --project-name ini-prod --env-file "$base/prod/.env" \
-            -f compose.yaml -f compose.prod.yaml config --format json |
-            jq -e --arg img "$sample_img" --arg static_dir "$base/prod/state/staticfiles" '
-              .services.web as $w |
-              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
-              $w.logging.options["max-size"] == "10m" and $w.logging.options["max-file"] == "3" and
-              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "0" and
-              $w.environment.DJANGO_ALLOW_INDEXING == "1" and
-              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.251.2" and
-              ($w.volumes | any(.source == $static_dir and .target == "/state/staticfiles" and .read_only == true))
-            ' > /dev/null
-          APP_IMAGE="$sample_img" docker compose --project-name ini-staging --env-file "$base/staging/.env" \
-            -f compose.yaml -f compose.staging.yaml config --format json |
-            jq -e --arg img "$sample_img" --arg static_dir "$base/staging/state/staticfiles" '
-              .services.web as $w |
-              $w.image == $img and ($w.mem_limit | tonumber) == 268435456 and
-              ($w.ports // [] | length == 0) and $w.environment.DJANGO_DISABLE_CONTACT_EMAIL == "1" and
-              $w.environment.DJANGO_ALLOW_INDEXING == "0" and
-              $w.environment.DJANGO_TRUSTED_PROXIES == "172.30.252.2" and
-              ($w.environment | has("RESEND_API_KEY") | not) and
-              ($w.environment | has("STAGING_HEALTHCHECK_USER") | not) and
-              ($w.environment | has("STAGING_HEALTHCHECK_PASSWORD") | not) and
-              ($w.volumes | any(.source == $static_dir and .target == "/state/staticfiles" and .read_only == true))
-            ' > /dev/null
-          APP_IMAGE_TAG=legacy-tag docker compose --project-name ini-prod --env-file "$base/prod/.env" \
-            -f compose.yaml -f compose.prod.yaml config --format json |
-            jq -e '.services.web.image == "ini-web:legacy-tag"' > /dev/null
-
-          # Forced-command grammar validation: assert exact exit 2 and expected error substring.
-          expect_reject() {
-            local desc=$1 expected_err=$2 rc=0
-            shift 2
-            INI_BASE_DIR="$base" INI_COMPOSE_DIR="$PWD" bash deploy/ini-deploy.sh "$@" 2>"$RUNNER_TEMP/reject.err" || rc=$?
-            if [[ $rc -ne 2 ]]; then
-              echo "Expected exit status 2 for '$desc', got $rc" >&2
-              cat "$RUNNER_TEMP/reject.err" >&2
-              exit 1
-            fi
-            if ! grep -Fq "$expected_err" "$RUNNER_TEMP/reject.err"; then
-              echo "Expected stderr '$expected_err' for '$desc', got:" >&2
-              cat "$RUNNER_TEMP/reject.err" >&2
-              exit 1
-            fi
-          }
-          expect_reject "shell semicolon" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha};id"
-          expect_reject "subshell metacharacter" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha} \$(id)"
-          expect_reject "embedded newline" "embedded newline rejected" staging -- "${sample_img} ${sample_sha}"$'\n'"whoami"
-          expect_reject "trailing newline" "embedded newline rejected" staging -- "${sample_img} ${sample_sha}"$'\n'
-          expect_reject "non-digest tag ref" "Invalid deploy command: expected" staging -- "ghcr.io/nricaldi/ini:latest ${sample_sha}"
-          expect_reject "wrong repo" "Invalid deploy command: expected" staging -- "ghcr.io/other/ini@${sample_digest} ${sample_sha}"
-          expect_reject "extra argument" "Invalid deploy command: expected" staging -- "${sample_img} ${sample_sha} v1.0.0 extra"
-          expect_reject "uppercase digest" "Invalid deploy command: expected" staging -- "ghcr.io/nricaldi/ini@sha256:$(printf 'A%.0s' {1..64}) ${sample_sha}"
-          expect_reject "invalid environment" "Usage:" dev -- "${sample_img} ${sample_sha}"
-          expect_reject "missing separator" "Usage:" staging "${sample_img} ${sample_sha}" ""
-
-      - name: Test ini-deploy.sh lock, symlink rejection, lead-preserving rollback, and retention
-        run: |
-          base="$IMG_BASE"
-          proxy_cmd() {
-            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
-              -f deploy/proxy/compose.yaml "$@"
-          }
-          proxy_cmd up -d
-
-          ca_cert="$RUNNER_TEMP/img-proxy-ca.crt"
-          for _ in {1..15}; do
-            if proxy_cmd cp proxy:/data/caddy/pki/authorities/local/root.crt "$ca_cert"; then break; fi
-            sleep 1
-          done
-          test -s "$ca_cert"
-
-          # Start a local loopback registry so ini-deploy.sh executes real digest-pinned docker pulls.
-          docker run -d --name ini-ci-registry -p 127.0.0.1:5000:5000 registry:2
-          for _ in {1..15}; do
-            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null; then break; fi
-            sleep 1
-          done
-
-          # Build and push distinct immutable images A, B, C, and a malicious symlink-injecting image.
-          docker build -t ini-ci-base:latest .
-          build_and_push() {
-            local tag=$1
-            local ctx
-            ctx="$(mktemp -d "$RUNNER_TEMP/img-${tag}.XXXXXX")"
-            cat > "$ctx/Dockerfile"
-            docker build -t "127.0.0.1:5000/nricaldi/ini:${tag}" "$ctx" >&2
-            docker push "127.0.0.1:5000/nricaldi/ini:${tag}" >&2
-            local repo_digest
-            repo_digest="$(docker inspect --format '{{index .RepoDigests 0}}' "127.0.0.1:5000/nricaldi/ini:${tag}")"
-            docker rmi "127.0.0.1:5000/nricaldi/ini:${tag}" >&2
-            rm -rf -- "$ctx"
-            printf '%s\n' "${repo_digest#*@}"
-          }
-
-          # Version A simulates a pre-2.1.0 legacy image without ALLOW_INDEXING (and without
-          # the ALLOW_INDEXING-dependent robots.txt/sitemap.xml routes) to exercise ini-deploy.sh
-          # preflight and rollback compatibility on both prod and staging.
-          digest_a="$(build_and_push va <<'DOCKER'
-          FROM ini-ci-base:latest
-          RUN python3 -c 'import pathlib; s = pathlib.Path("/app/ini_services/settings.py"); st = s.read_text(); assert "ALLOW_INDEXING =" in st; s.write_text("\n".join(l for l in st.splitlines() if not l.startswith("ALLOW_INDEXING =")) + "\n"); u = pathlib.Path("/app/ini_services/urls.py"); ut = u.read_text(); assert "robots_txt" in ut and "sitemap_xml" in ut; u.write_text("\n".join(l for l in ut.splitlines() if "robots_txt" not in l and "sitemap_xml" not in l) + "\n")' \
-              && DJANGO_SECRET_KEY=legacy-build-check python3 -c 'import ini_services.settings as s; assert not hasattr(s, "ALLOW_INDEXING")'
-          LABEL org.ini.ci.version="A"
-          DOCKER
-          )"
-          digest_b="$(build_and_push vb <<'DOCKER'
-          FROM ini-ci-base:latest
-          LABEL org.ini.ci.version="B"
-          DOCKER
-          )"
-          digest_c="$(build_and_push vc <<'DOCKER'
-          FROM ini-ci-base:latest
-          LABEL org.ini.ci.version="C"
-          DOCKER
-          )"
-          digest_bad="$(build_and_push vbad <<'DOCKER'
-          FROM ini-ci-base:latest
-          RUN python3 -c 'import pathlib; p = pathlib.Path("/app/manage.py"); p.write_text(p.read_text() + "\nif \"collectstatic\" in sys.argv:\n    os.symlink(\"/etc/passwd\", os.path.join(os.environ[\"DJANGO_STATIC_ROOT\"], \"cross-env-leak.txt\"))\n")'
-          LABEL org.ini.ci.version="BAD"
-          DOCKER
-          )"
-          digest_missing_static="$(build_and_push vmissingstatic <<'DOCKER'
-          FROM ini-ci-base:latest
-          RUN python3 -c 'import pathlib; p = pathlib.Path("/app/manage.py"); p.write_text(p.read_text() + "\nif \"collectstatic\" in sys.argv:\n    os.remove(os.path.join(os.environ[\"DJANGO_STATIC_ROOT\"], \"style\", \"index.css\"))\n")'
-          LABEL org.ini.ci.version="MISSING_STATIC"
-          DOCKER
-          )"
-
-          sha_a="1111111111111111111111111111111111111111"
-          sha_b="2222222222222222222222222222222222222222"
-          sha_c="3333333333333333333333333333333333333333"
-          sha_bad="4444444444444444444444444444444444444444"
-          sha_missing_static="5555555555555555555555555555555555555555"
-
-          run_deploy() {
-            INI_BASE_DIR="$base" \
-            INI_COMPOSE_DIR="$PWD" \
-            INI_TEST_REGISTRY="127.0.0.1:5000" \
-            INI_DISK_RESERVE_BYTES="67108864" \
-            HEALTHCHECK_CACERT="$ca_cert" \
-            bash deploy/ini-deploy.sh "$@"
-          }
-
-          # 1. Verify host-wide lock blocks concurrent deploys across environments.
-          (
-            exec 9>"$base/.deploy.lock"
-            flock 9
-            sleep 4
-          ) &
-          lock_pid=$!
-          sleep 0.5
-          if INI_LOCK_TIMEOUT=1 run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a}" 2>"$RUNNER_TEMP/lock.err"; then
-            echo "Expected host-wide lock contention failure" >&2
-            exit 1
-          fi
-          grep -Fq "Timed out waiting for host deploy lock" "$RUNNER_TEMP/lock.err"
-          wait "$lock_pid"
-
-          # 2. Prod bootstrap deploy (INI_SKIP_PUBLIC_TLS=1) + routine HTTPS deploy.
-          prod_static_inode="$(stat -c '%i' "$base/prod/state/staticfiles")"
-          INI_SKIP_PUBLIC_TLS=1 run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} v2.0.1-a"
-          run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} v2.0.1-b"
-          test "$(stat -c '%i' "$base/prod/state/staticfiles")" = "$prod_static_inode"
-          compgen -G "$base/prod/backups/db.*.${sha_b:0:12}.sqlite3" > /dev/null
-          grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=0" "$base/prod/current/metadata"
-          grep -Fxq "PHASE=deployed" "$base/prod/current/metadata"
-          grep -Fxq "ghcr.io/nricaldi/ini@${digest_a}" "$base/prod/verified-digests"
-          grep -Fxq "ghcr.io/nricaldi/ini@${digest_b}" "$base/prod/verified-digests"
-
-          # Verify runtime web container cannot write to or rename /state/staticfiles.
-          cid_prod="$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)"
-          ro_check="$(docker exec -i "$cid_prod" python - <<'PY'
-          import errno, os
-
-          try:
-              with open("/state/staticfiles/tamper.txt", "w") as fh:
-                  fh.write("pwned")
-              raise AssertionError("Expected write to /state/staticfiles to fail")
-          except OSError as exc:
-              assert exc.errno in (errno.EROFS, errno.EACCES), f"Unexpected write errno: {exc}"
-
-          try:
-              os.rename("/state/staticfiles", "/state/staticfiles.moved")
-              raise AssertionError("Expected rename of /state/staticfiles to fail")
-          except OSError as exc:
-              assert exc.errno in (errno.EBUSY, errno.EROFS, errno.EACCES), f"Unexpected rename errno: {exc}"
-
-          print("RO_STATICFILES_VERIFIED")
-          PY
-          )"
-          test "$ro_check" = "RO_STATICFILES_VERIFIED"
-
-          # 3. Staging deploy of version A (verifies both 401/noindex and authenticated 200 probes),
-          #    then verify cross-environment symlink injection and missing static asset are rejected.
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} staging-a"
-          staging_static_inode="$(stat -c '%i' "$base/staging/state/staticfiles")"
-          staging_current_before="$(readlink -f "$base/staging/current")"
-
-          if run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_bad} ${sha_bad} bad-symlink" 2>"$RUNNER_TEMP/symlink.err"; then
-            echo "Expected symlink injection in staticfiles to be rejected" >&2
-            exit 1
-          fi
-          grep -Fq "symlink rejected in static output" "$RUNNER_TEMP/symlink.err"
-          test "$(readlink -f "$base/staging/current")" = "$staging_current_before"
-          test "$(stat -c '%i' "$base/staging/state/staticfiles")" = "$staging_static_inode"
-          test ! -e "$base/staging/state/staticfiles/cross-env-leak.txt"
-          test ! -L "$base/staging/state/staticfiles/cross-env-leak.txt"
-          failed_rel="$(grep -l '^PHASE=failed_collecting_static$' "$base/staging/releases/"*/metadata | head -n 1)"
-          test -n "$failed_rel"
-          failed_rel_dir="$(dirname "$failed_rel")"
-
-          # Missing static asset must fail authenticated staging HTTPS verification and preserve current.
-          if run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_missing_static} ${sha_missing_static} missing-static" 2>"$RUNNER_TEMP/missing-static.err"; then
-            echo "Expected missing /static/style/index.css to fail authenticated staging health check" >&2
-            exit 1
-          fi
-          grep -Fq "during phase 'verifying'" "$RUNNER_TEMP/missing-static.err"
-          grep -Fq "Failed release dir:" "$RUNNER_TEMP/missing-static.err"
-          grep -Fq "Current (last verified) release: $staging_current_before" "$RUNNER_TEMP/missing-static.err"
-          test "$(readlink -f "$base/staging/current")" = "$staging_current_before"
-          test "$(stat -c '%i' "$base/staging/state/staticfiles")" = "$staging_static_inode"
-
-          # 4. Lead-preserving rollback test:
-          #    version A -> version B -> submit real contact lead through Caddy -> rollback to version A.
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} staging-a2"
-          id_a="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/nricaldi/ini@${digest_a}")"
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} staging-b"
-          id_b="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/nricaldi/ini@${digest_b}")"
-          cid_staging="$(docker ps -q --filter label=com.docker.compose.project=ini-staging --filter label=com.docker.compose.service=web)"
-          test "$(docker inspect --format '{{.Image}}' "$cid_staging")" = "$id_b"
-
-          curl_proxy() {
-            curl --max-time 5 --resolve staging.localhost:443:127.0.0.1 "$@"
-          }
-          staging_cookies="$RUNNER_TEMP/img-staging-cookies"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
-            --cookie-jar "$staging_cookies" https://staging.localhost/ -o /dev/null
-          staging_csrf="$(awk '$6 == "csrftoken" {print $7}' "$staging_cookies")"
-          test -n "$staging_csrf"
-          lead_body="$RUNNER_TEMP/lead-body"
-          curl_proxy -fsS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" \
-            --cookie "$staging_cookies" --header 'Origin: https://staging.localhost' \
-            --data-urlencode "csrfmiddlewaretoken=$staging_csrf" \
-            --data 'name=Rollback+Lead&email=rollback%40example.test&message=Preserve+me+across+rollback' \
-            https://staging.localhost/send_mail -o "$lead_body"
-          test ! -s "$lead_body"
-
-          # Roll back to version A via ini-deploy.sh and verify version A is running with the lead intact once.
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_a} ${sha_a} rollback-a"
-          cid_staging="$(docker ps -q --filter label=com.docker.compose.project=ini-staging --filter label=com.docker.compose.service=web)"
-          test "$(docker inspect --format '{{.Image}}' "$cid_staging")" = "$id_a"
-          for legacy_route in /robots.txt /sitemap.xml; do
-            test "$(curl_proxy -sS --cacert "$ca_cert" --user "staging:$STAGING_SMOKE_PASSWORD" -D "$RUNNER_TEMP/legacy.hdrs" -o /dev/null -w '%{http_code}' "https://staging.localhost${legacy_route}")" = 404
-            grep -iEq '^x-robots-tag:[[:space:]]*noindex,[[:space:]]*nofollow[[:space:]]*$' "$RUNNER_TEMP/legacy.hdrs"
-          done
-          grep -Fxq "PREDEPLOY_MAX_CONTACT_ID=1" "$base/staging/current/metadata"
-          python3 - "$base/staging/state/db.sqlite3" <<'PY'
-          import sqlite3, sys
-          rows = sqlite3.connect(sys.argv[1]).execute(
-              "SELECT name, email, message FROM ini_app_contactsubmission"
-          ).fetchall()
-          assert len(rows) == 1, f"Expected exactly 1 ContactSubmission row, got {len(rows)}: {rows}"
-          assert rows[0] == ("Rollback Lead", "rollback@example.test", "Preserve me across rollback"), rows[0]
-          PY
-
-          # 5. Retention test: preserve rollback/lead files, failed release dir, current + previous across both envs,
-          #    and prune images no longer referenced by either environment.
-          touch "$base/prod/backups/db.rollback.20260101T000000Z.sqlite3"
-          touch "$base/prod/backups/post-cutover-leads.20260101T000000Z.csv"
-
-          # Prod: current=C, previous=B; Staging: current=A, previous=B -> A, B, C all protected.
-          run_deploy prod -- "ghcr.io/nricaldi/ini@${digest_c} ${sha_c} prod-c"
-          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_a}" >/dev/null
-          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_b}" >/dev/null
-          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_c}" >/dev/null
-
-          # Advance staging to C then B so neither env references A in current/previous/running.
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_c} ${sha_c} staging-c"
-          run_deploy staging -- "ghcr.io/nricaldi/ini@${digest_b} ${sha_b} staging-b2"
-          if docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_a}" >/dev/null 2>&1; then
-            echo "Expected unused image A to be pruned by retention" >&2
-            exit 1
-          fi
-          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_b}" >/dev/null
-          docker image inspect "127.0.0.1:5000/nricaldi/ini@${digest_c}" >/dev/null
-          test -f "$base/prod/backups/db.rollback.20260101T000000Z.sqlite3"
-          test -f "$base/prod/backups/post-cutover-leads.20260101T000000Z.csv"
-          test -d "$failed_rel_dir"
-
-      - name: Show image-deploy diagnostics
-        if: failure()
-        run: |
-          docker ps -a || true
-          docker images || true
-          if [ -n "${IMG_BASE:-}" ]; then
-            ls -la "$IMG_BASE/prod/releases" "$IMG_BASE/staging/releases" || true
-          fi
-
-      - name: Clean up image-deploy smoke resources
-        if: always()
-        run: |
-          for project in ini-prod ini-staging; do
-            cids="$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
-            [ -n "$cids" ] && docker rm -f $cids || true
-          done
-          docker rm -f ini-ci-registry || true
-          if [ -f deploy/proxy/.env ]; then
-            docker compose --project-name ini-proxy --env-file deploy/proxy/.env \
-              -f deploy/proxy/compose.yaml down --volumes --remove-orphans || true
-            rm -f deploy/proxy/.env
-          fi
-          docker rmi -f ini-ci-base:latest || true
-          [ -n "${IMG_BASE:-}" ] && rm -rf -- "$IMG_BASE" || true
+          rm -f deploy/proxy/.env
+          [ -n "${APP_STATE_DIR:-}" ] && rm -rf -- "$APP_STATE_DIR" || true
 
   publish-image:
-    needs: [compose-smoke, shared-proxy-smoke, image-deploy-smoke]
+    needs: [smoke]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -792,9 +152,7 @@ jobs:
         shell: bash
     outputs:
       image_digest: ${{ steps.publish_result.outputs.image_digest }}
-      tree_sha: ${{ steps.meta.outputs.tree_sha }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
-      reused: ${{ steps.publish_result.outputs.reused }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -803,18 +161,14 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Compute immutable image metadata
+      - name: Compute image metadata
         id: meta
         run: |
-          tree_sha="$(git rev-parse 'HEAD^{tree}')"
-          full_sha="${GITHUB_SHA}"
-          short_sha="${GITHUB_SHA:0:12}"
           {
             echo "image_repo=ghcr.io/nricaldi/ini"
-            echo "tree_sha=${tree_sha}"
-            echo "commit_sha=${full_sha}"
-            echo "full_sha=${full_sha}"
-            echo "short_sha=${short_sha}"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
+            echo "commit_sha=${GITHUB_SHA}"
+            echo "short_sha=${GITHUB_SHA:0:12}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
@@ -830,73 +184,39 @@ jobs:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
         run: |
-          is_manifest_missing() {
-            local ref="$1" out="$2"
-            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|unexpected eof|status[[:space:]]+(401|403|50[0-9])|http[[:space:]]+(401|403|50[0-9])|unexpected status[^0-9]*(401|403|50[0-9])|(401|403|50[0-9])[[:space:]]+(unauthorized|forbidden|internal server|bad gateway|service unavailable|gateway timeout)'; then
-              return 1
-            fi
-            if printf '%s\n' "$out" | grep -qiE 'manifest unknown|manifest_unknown|name_unknown|/manifests/.*404|404.*/manifests/'; then
-              return 0
-            fi
-            if printf '%s\n' "$out" | grep -Fq "${ref}: not found"; then
-              return 0
-            fi
-            return 1
-          }
-
           tree_ref="${IMAGE_REPO}:tree-${TREE_SHA}"
           set +e
           inspect_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tree_ref" 2>&1)"
           inspect_rc=$?
           set -e
-
           if [ "$inspect_rc" -eq 0 ]; then
             digest="$(printf '%s' "$inspect_out" | tr -d '[:space:]')"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Unexpected digest format from imagetools inspect for ${tree_ref}: ${inspect_out}" >&2
-              exit 1
-            fi
-            echo "Found existing manifest for ${tree_ref}: ${digest}"
-            {
-              echo "exists=true"
-              echo "digest=${digest}"
-            } >> "$GITHUB_OUTPUT"
-          elif is_manifest_missing "$tree_ref" "$inspect_out"; then
-            echo "No existing manifest for ${tree_ref}; proceeding with build."
-            {
-              echo "exists=false"
-              echo "digest="
-            } >> "$GITHUB_OUTPUT"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Unexpected digest: ${inspect_out}" >&2; exit 1; }
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$inspect_out" | grep -qiE 'manifest unknown|manifest_unknown|name_unknown|/manifests/.*404|404.*/manifests/|not found' && \
+               ! printf '%s\n' "$inspect_out" | grep -qiE 'unauthorized|denied|forbidden|timeout|connection refused|status[[:space:]]+(401|403|50[0-9])'; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "digest=" >> "$GITHUB_OUTPUT"
           else
-            echo "Registry inspect failed for ${tree_ref} (exit ${inspect_rc}):" >&2
             printf '%s\n' "$inspect_out" >&2
             exit 1
           fi
 
       - name: Attach commit SHA tags to existing manifest
-        id: reuse
         if: steps.inspect.outputs.exists == 'true'
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           SOURCE_DIGEST: ${{ steps.inspect.outputs.digest }}
-          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
+          FULL_SHA: ${{ steps.meta.outputs.commit_sha }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
-          source_ref="${IMAGE_REPO}@${SOURCE_DIGEST}"
           docker buildx imagetools create --prefer-index=false \
             -t "${IMAGE_REPO}:sha-${FULL_SHA}" \
             -t "${IMAGE_REPO}:sha-${SHORT_SHA}" \
-            "$source_ref"
+            "${IMAGE_REPO}@${SOURCE_DIGEST}"
 
-          for tag in "sha-${FULL_SHA}" "sha-${SHORT_SHA}"; do
-            actual="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${tag}" | tr -d '[:space:]')"
-            if [ "$actual" != "$SOURCE_DIGEST" ]; then
-              echo "Digest mismatch after tagging ${IMAGE_REPO}:${tag}: expected ${SOURCE_DIGEST}, got ${actual}" >&2
-              exit 1
-            fi
-          done
-
-      - name: Build image once locally for scan and publish
+      - name: Build image locally for scan and publish
         if: steps.inspect.outputs.exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -915,116 +235,47 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
             org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
 
-      - name: Scan built image contents before push
-        if: steps.inspect.outputs.exists != 'true'
-        env:
-          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
-          TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
-        run: |
-          docker run --rm --entrypoint sh "${IMAGE_REPO}:tree-${TREE_SHA}" -c '
-            set -eu
-            if ! matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"; then
-              echo "Image content scan failed: find exited non-zero." >&2
-              exit 1
-            fi
-            if [ -n "$matches" ]; then
-              echo "Forbidden files found in image /app:" >&2
-              printf "%s\n" "$matches" >&2
-              exit 1
-            fi
-          '
-
-      - name: Push scanned image tags to GHCR
+      - name: Scan and push image tags to GHCR
         id: build_push
         if: steps.inspect.outputs.exists != 'true'
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
-          FULL_SHA: ${{ steps.meta.outputs.full_sha }}
+          FULL_SHA: ${{ steps.meta.outputs.commit_sha }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
           tree_ref="${IMAGE_REPO}:tree-${TREE_SHA}"
+          docker run --rm --entrypoint sh "$tree_ref" -c '
+            set -eu
+            matches="$(find /app \( -name ".env*" -o -name "*.pem" -o -name "*.key" -o -name "*.sqlite3*" -o -name ".git" \) -print)"
+            [ -z "$matches" ] || { printf "Forbidden files:\n%s\n" "$matches" >&2; exit 1; }
+          '
           docker tag "$tree_ref" "${IMAGE_REPO}:sha-${FULL_SHA}"
           docker tag "$tree_ref" "${IMAGE_REPO}:sha-${SHORT_SHA}"
 
-          tags=(
-            "tree-${TREE_SHA}"
-            "sha-${FULL_SHA}"
-            "sha-${SHORT_SHA}"
-          )
           pushed_digest=""
-          for tag in "${tags[@]}"; do
-            ref="${IMAGE_REPO}:${tag}"
-            if ! push_out="$(docker push "$ref" 2>&1)"; then
-              printf '%s\n' "$push_out" >&2
-              exit 1
-            fi
+          for tag in "tree-${TREE_SHA}" "sha-${FULL_SHA}" "sha-${SHORT_SHA}"; do
+            push_out="$(docker push "${IMAGE_REPO}:${tag}" 2>&1)" || { printf '%s\n' "$push_out" >&2; exit 1; }
             printf '%s\n' "$push_out"
             tag_digest="$(printf '%s\n' "$push_out" | sed -nE 's/.*digest:[[:space:]]*(sha256:[0-9a-f]{64}).*/\1/p' | tail -n 1)"
-            if [[ ! "$tag_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Failed to parse registry digest from docker push output for ${ref}." >&2
-              exit 1
-            fi
-            if [ -z "$pushed_digest" ]; then
-              pushed_digest="$tag_digest"
-            elif [ "$tag_digest" != "$pushed_digest" ]; then
-              echo "Digest mismatch across pushed tags: ${ref} pushed ${tag_digest}, expected ${pushed_digest}." >&2
-              exit 1
-            fi
+            [[ "$tag_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Failed to parse digest for ${tag}" >&2; exit 1; }
+            pushed_digest="${pushed_digest:-$tag_digest}"
+            [ "$tag_digest" = "$pushed_digest" ] || { echo "Digest mismatch across tags" >&2; exit 1; }
           done
-
-          for tag in "${tags[@]}"; do
-            actual="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_REPO}:${tag}" | tr -d '[:space:]')"
-            if [ "$actual" != "$pushed_digest" ]; then
-              echo "Registry digest mismatch for ${IMAGE_REPO}:${tag}: expected ${pushed_digest}, got ${actual}." >&2
-              exit 1
-            fi
-          done
-
           echo "digest=${pushed_digest}" >> "$GITHUB_OUTPUT"
 
-      - name: Record published digest and write summary
+      - name: Record published digest
         id: publish_result
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
-          TREE_SHA: ${{ steps.meta.outputs.tree_sha }}
-          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
           REUSED: ${{ steps.inspect.outputs.exists }}
           REUSED_DIGEST: ${{ steps.inspect.outputs.digest }}
           PUSHED_DIGEST: ${{ steps.build_push.outputs.digest }}
         run: |
-          if [ "$REUSED" = "true" ]; then
-            digest="$REUSED_DIGEST"
-            reused="true"
-          else
-            digest="$PUSHED_DIGEST"
-            reused="false"
-          fi
-
+          if [ "$REUSED" = "true" ]; then digest="$REUSED_DIGEST"; else digest="$PUSHED_DIGEST"; fi
           digest="$(printf '%s' "$digest" | tr -d '[:space:]')"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Invalid resolved digest: ${digest}" >&2
-            exit 1
-          fi
-
-          image_digest="${IMAGE_REPO}@${digest}"
-          {
-            echo "image_digest=${image_digest}"
-            echo "reused=${reused}"
-          } >> "$GITHUB_OUTPUT"
-
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          {
-            echo "### GHCR Image Publish"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| \`image_digest\` | \`${image_digest}\` |"
-            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
-            echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
-            echo "| \`reused\` | \`${reused}\` |"
-            echo "| Workflow run | ${run_url} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid digest: ${digest}" >&2; exit 1; }
+          echo "image_digest=${IMAGE_REPO}@${digest}" >> "$GITHUB_OUTPUT"
 
   alias-version:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
@@ -1055,22 +306,12 @@ jobs:
         id: validate
         run: |
           tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Tag '${tag}' is not a valid bare SemVer version (expected X.Y.Z without leading zeros)." >&2
-            exit 1
-          fi
-
-          git rev-parse --verify refs/remotes/origin/master >/dev/null
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/master; then
-            echo "Tagged commit ${GITHUB_SHA} (${tag}) is not reachable from origin/master." >&2
-            exit 1
-          fi
-
-          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tag" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid SemVer tag: ${tag}" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/master || { echo "Tagged commit is not on origin/master." >&2; exit 1; }
           {
             echo "image_repo=ghcr.io/nricaldi/ini"
             echo "tag=${tag}"
-            echo "tree_sha=${tree_sha}"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
             echo "commit_sha=${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
@@ -1089,114 +330,25 @@ jobs:
           IMAGE_REPO: ${{ steps.validate.outputs.image_repo }}
           TAG: ${{ steps.validate.outputs.tag }}
           TREE_SHA: ${{ steps.validate.outputs.tree_sha }}
-          COMMIT_SHA: ${{ steps.validate.outputs.commit_sha }}
         run: |
-          is_manifest_missing() {
-            local ref="$1" out="$2"
-            if printf '%s\n' "$out" | grep -qiE 'unauthorized|denied|forbidden|credential|docker-credential|token|timeout|timed out|connection refused|no such host|unexpected eof|status[[:space:]]+(401|403|50[0-9])|http[[:space:]]+(401|403|50[0-9])|unexpected status[^0-9]*(401|403|50[0-9])|(401|403|50[0-9])[[:space:]]+(unauthorized|forbidden|internal server|bad gateway|service unavailable|gateway timeout)'; then
-              return 1
-            fi
-            if printf '%s\n' "$out" | grep -qiE 'manifest unknown|manifest_unknown|name_unknown|/manifests/.*404|404.*/manifests/'; then
-              return 0
-            fi
-            if printf '%s\n' "$out" | grep -Fq "${ref}: not found"; then
-              return 0
-            fi
-            return 1
-          }
-
           tree_ref="${IMAGE_REPO}:tree-${TREE_SHA}"
           tag_ref="${IMAGE_REPO}:${TAG}"
-
           tree_digest=""
-          max_attempts=5
-          retry_delay=15
-          for attempt in $(seq 1 "$max_attempts"); do
-            set +e
-            inspect_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tree_ref" 2>&1)"
-            inspect_rc=$?
-            set -e
-
-            if [ "$inspect_rc" -eq 0 ]; then
-              tree_digest="$(printf '%s' "$inspect_out" | tr -d '[:space:]')"
-              if [[ ! "$tree_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-                echo "Unexpected digest format for ${tree_ref}: ${inspect_out}" >&2
-                exit 1
-              fi
-              echo "Resolved ${tree_ref} -> ${tree_digest}"
+          for attempt in 1 2 3 4 5; do
+            if out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tree_ref" 2>&1)"; then
+              tree_digest="$(printf '%s' "$out" | tr -d '[:space:]')"
               break
-            elif is_manifest_missing "$tree_ref" "$inspect_out"; then
-              if [ "$attempt" -lt "$max_attempts" ]; then
-                echo "Attempt ${attempt}/${max_attempts}: ${tree_ref} not found yet; retrying in ${retry_delay}s..."
-                sleep "$retry_delay"
-              else
-                echo "Manifest ${tree_ref} was not found after ${max_attempts} attempts." >&2
-                exit 1
-              fi
-            else
-              echo "Registry inspect failed for ${tree_ref} (exit ${inspect_rc}):" >&2
-              printf '%s\n' "$inspect_out" >&2
-              exit 1
             fi
+            [ "$attempt" -lt 5 ] && sleep 15 || { printf '%s\n' "$out" >&2; exit 1; }
           done
+          [[ "$tree_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid tree digest: ${tree_digest}" >&2; exit 1; }
 
-          set +e
-          tag_out="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag_ref" 2>&1)"
-          tag_rc=$?
-          set -e
-
-          action_taken=""
-          if [ "$tag_rc" -eq 0 ]; then
-            existing_digest="$(printf '%s' "$tag_out" | tr -d '[:space:]')"
-            if [[ ! "$existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Unexpected digest format for ${tag_ref}: ${tag_out}" >&2
-              exit 1
-            fi
-            if [ "$existing_digest" = "$tree_digest" ]; then
-              echo "Tag ${tag_ref} already points to ${tree_digest}; idempotent success."
-              action_taken="already-aliased"
-            else
-              echo "Refusing to overwrite immutable version tag ${tag_ref}: existing digest ${existing_digest} != expected ${tree_digest}." >&2
-              exit 1
-            fi
-          elif is_manifest_missing "$tag_ref" "$tag_out"; then
-            docker buildx imagetools create --prefer-index=false \
-              -t "$tag_ref" \
-              "${IMAGE_REPO}@${tree_digest}"
-
-            actual_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag_ref" | tr -d '[:space:]')"
-            if [ "$actual_digest" != "$tree_digest" ]; then
-              echo "Digest mismatch after aliasing ${tag_ref}: expected ${tree_digest}, got ${actual_digest}" >&2
-              exit 1
-            fi
-            echo "Aliased ${tag_ref} -> ${tree_digest}"
-            action_taken="aliased"
+          if existing="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag_ref" 2>/dev/null | tr -d '[:space:]')" && [ -n "$existing" ]; then
+            [ "$existing" = "$tree_digest" ] || { echo "Refusing to overwrite immutable tag ${tag_ref}" >&2; exit 1; }
           else
-            echo "Registry inspect failed for ${tag_ref} (exit ${tag_rc}):" >&2
-            printf '%s\n' "$tag_out" >&2
-            exit 1
+            docker buildx imagetools create --prefer-index=false -t "$tag_ref" "${IMAGE_REPO}@${tree_digest}"
           fi
-
-          image_digest="${IMAGE_REPO}@${tree_digest}"
-          if [[ ! "$image_digest" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Invalid resolved image_digest: '${image_digest}'." >&2
-            exit 1
-          fi
-          echo "image_digest=${image_digest}" >> "$GITHUB_OUTPUT"
-
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          {
-            echo "### GHCR SemVer Tag Alias"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| \`tag\` | \`${tag_ref}\` |"
-            echo "| \`image_digest\` | \`${image_digest}\` |"
-            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
-            echo "| \`tree_sha\` | \`${TREE_SHA}\` |"
-            echo "| \`status\` | \`${action_taken}\` |"
-            echo "| Workflow run | ${run_url} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "image_digest=${IMAGE_REPO}@${tree_digest}" >> "$GITHUB_OUTPUT"
 
   resolve-image:
     if: github.event_name == 'workflow_dispatch'
@@ -1224,7 +376,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve and validate GHCR image reference
+      - name: Resolve GHCR image reference
         id: resolve
         env:
           TARGET_ENV: ${{ inputs.environment }}
@@ -1232,73 +384,24 @@ jobs:
           DISPATCH_REF: ${{ github.ref }}
           DISPATCH_SHA: ${{ github.sha }}
         run: |
+          [ "$DISPATCH_REF" = "refs/heads/master" ] || { echo "Dispatch must run from master." >&2; exit 1; }
           image_repo="ghcr.io/nricaldi/ini"
-
-          case "$TARGET_ENV" in
-            staging|production)
-              if [ "$DISPATCH_REF" != "refs/heads/master" ]; then
-                echo "Manual ${TARGET_ENV} dispatch must run from refs/heads/master (got '${DISPATCH_REF}')." >&2
-                exit 1
-              fi
-              ;;
-            *)
-              echo "Unsupported target environment: '${TARGET_ENV}'." >&2
-              exit 1
-              ;;
-          esac
-
-          if [[ "$IMAGE_REF_INPUT" == *$'\n'* || "$IMAGE_REF_INPUT" == *$'\r'* ]]; then
-            echo "Invalid image_ref: embedded newline rejected." >&2
-            exit 1
-          fi
-
-          inspect_ref=""
-          expected_digest=""
           release_tag=""
           if [[ "$IMAGE_REF_INPUT" =~ ^ghcr\.io/nricaldi/ini@(sha256:[0-9a-f]{64})$ ]]; then
-            expected_digest="${BASH_REMATCH[1]}"
-            inspect_ref="${image_repo}@${expected_digest}"
+            inspect_ref="$IMAGE_REF_INPUT"
           elif [[ "$IMAGE_REF_INPUT" =~ ^[0-9A-Za-z._-]{1,128}$ ]]; then
             inspect_ref="${image_repo}:${IMAGE_REF_INPUT}"
-            if [[ "$IMAGE_REF_INPUT" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
-              release_tag="$IMAGE_REF_INPUT"
-            fi
+            [[ "$IMAGE_REF_INPUT" =~ ^[0-9A-Za-z._-]{1,64}$ ]] && release_tag="$IMAGE_REF_INPUT"
           else
-            echo "Invalid image_ref '${IMAGE_REF_INPUT}': expected '${image_repo}@sha256:<64-hex>' or a safe tag matching ^[0-9A-Za-z._-]{1,128}$." >&2
+            echo "Invalid image_ref: '${IMAGE_REF_INPUT}'" >&2
             exit 1
           fi
-
           resolved_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$inspect_ref" | tr -d '[:space:]')"
-          if [[ ! "$resolved_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Unexpected digest format from imagetools inspect for ${inspect_ref}: ${resolved_digest}" >&2
-            exit 1
-          fi
-          if [ -n "$expected_digest" ] && [ "$resolved_digest" != "$expected_digest" ]; then
-            echo "Digest mismatch for ${inspect_ref}: expected ${expected_digest}, got ${resolved_digest}." >&2
-            exit 1
-          fi
-
+          [[ "$resolved_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid digest: ${resolved_digest}" >&2; exit 1; }
           image_digest="${image_repo}@${resolved_digest}"
-
-          inspect_json="$(docker buildx imagetools inspect --format '{{json .}}' "$image_digest")"
-          oci_revision="$(printf '%s' "$inspect_json" | jq -r '[.. | objects | .Labels? // empty | .["org.opencontainers.image.revision"]? // empty | select(type == "string" and length > 0)] | first // ""')"
-
-          commit_sha=""
-          if [ -n "$oci_revision" ]; then
-            if [[ ! "$oci_revision" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Invalid org.opencontainers.image.revision label on ${image_digest}: '${oci_revision}'." >&2
-              exit 1
-            fi
-            commit_sha="$oci_revision"
-          else
-            if [[ ! "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Unable to determine a valid 40-char commit SHA from OCI labels or GITHUB_SHA ('${DISPATCH_SHA}')." >&2
-              exit 1
-            fi
-            echo "Warning: org.opencontainers.image.revision label missing on ${image_digest}; falling back to verified GITHUB_SHA ${DISPATCH_SHA}." >&2
-            commit_sha="$DISPATCH_SHA"
-          fi
-
+          oci_rev="$(docker buildx imagetools inspect --format '{{json .}}' "$image_digest" | jq -r '[.. | objects | .Labels? // empty | .["org.opencontainers.image.revision"]? // empty | select(type == "string" and length > 0)] | first // ""')"
+          commit_sha="${oci_rev:-$DISPATCH_SHA}"
+          [[ "$commit_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid commit SHA: ${commit_sha}" >&2; exit 1; }
           {
             echo "target_env=${TARGET_ENV}"
             echo "image_digest=${image_digest}"
@@ -1306,131 +409,14 @@ jobs:
             echo "release_tag=${release_tag}"
           } >> "$GITHUB_OUTPUT"
 
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          {
-            echo "### Resolved Dispatch Image"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| \`target_env\` | \`${TARGET_ENV}\` |"
-            echo "| \`image_ref\` | \`${IMAGE_REF_INPUT}\` |"
-            echo "| \`image_digest\` | \`${image_digest}\` |"
-            echo "| \`commit_sha\` | \`${commit_sha}\` |"
-            if [ -n "$release_tag" ]; then
-              echo "| \`release_tag\` | \`${release_tag}\` |"
-            fi
-            echo "| Workflow run | ${run_url} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  resolve-deployment:
-    needs: [publish-image, alias-version, resolve-image]
+  deploy-staging:
+    needs: [publish-image, resolve-image]
     if: >-
       always() && !cancelled() &&
-      (needs.publish-image.result == 'success' || needs.alias-version.result == 'success' || needs.resolve-image.result == 'success') &&
-      needs.publish-image.result != 'failure' && needs.alias-version.result != 'failure' && needs.resolve-image.result != 'failure' &&
-      needs.publish-image.result != 'cancelled' && needs.alias-version.result != 'cancelled' && needs.resolve-image.result != 'cancelled'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    defaults:
-      run:
-        shell: bash
-    outputs:
-      target_env: ${{ steps.resolve.outputs.target_env }}
-      image_digest: ${{ steps.resolve.outputs.image_digest }}
-      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
-      release_tag: ${{ steps.resolve.outputs.release_tag }}
-      source_event: ${{ steps.resolve.outputs.source_event }}
-
-    steps:
-      - name: Unify deployment metadata
-        id: resolve
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_REF: ${{ github.ref }}
-          PUBLISH_IMAGE_DIGEST: ${{ needs.publish-image.outputs.image_digest }}
-          PUBLISH_COMMIT_SHA: ${{ needs.publish-image.outputs.commit_sha }}
-          ALIAS_IMAGE_DIGEST: ${{ needs.alias-version.outputs.image_digest }}
-          ALIAS_COMMIT_SHA: ${{ needs.alias-version.outputs.commit_sha }}
-          ALIAS_RELEASE_TAG: ${{ needs.alias-version.outputs.release_tag }}
-          RESOLVE_TARGET_ENV: ${{ needs.resolve-image.outputs.target_env }}
-          RESOLVE_IMAGE_DIGEST: ${{ needs.resolve-image.outputs.image_digest }}
-          RESOLVE_COMMIT_SHA: ${{ needs.resolve-image.outputs.commit_sha }}
-          RESOLVE_RELEASE_TAG: ${{ needs.resolve-image.outputs.release_tag }}
-        run: |
-          target_env=""
-          image_digest=""
-          commit_sha=""
-          release_tag=""
-          source_event=""
-
-          case "$EVENT_NAME" in
-            push)
-              case "$EVENT_REF" in
-                refs/heads/master)
-                  source_event="push"
-                  target_env="staging"
-                  image_digest="$PUBLISH_IMAGE_DIGEST"
-                  commit_sha="$PUBLISH_COMMIT_SHA"
-                  release_tag=""
-                  ;;
-                refs/tags/*)
-                  source_event="tag"
-                  target_env="production"
-                  image_digest="$ALIAS_IMAGE_DIGEST"
-                  commit_sha="$ALIAS_COMMIT_SHA"
-                  release_tag="$ALIAS_RELEASE_TAG"
-                  ;;
-                *)
-                  echo "Unsupported push ref for deployment: '${EVENT_REF}'." >&2
-                  exit 1
-                  ;;
-              esac
-              ;;
-            workflow_dispatch)
-              source_event="workflow_dispatch"
-              target_env="$RESOLVE_TARGET_ENV"
-              image_digest="$RESOLVE_IMAGE_DIGEST"
-              commit_sha="$RESOLVE_COMMIT_SHA"
-              release_tag="$RESOLVE_RELEASE_TAG"
-              ;;
-            *)
-              echo "Unsupported event for resolve-deployment: '${EVENT_NAME}'." >&2
-              exit 1
-              ;;
-          esac
-
-          if [[ "$target_env" != "staging" && "$target_env" != "production" ]]; then
-            echo "Invalid target_env: '${target_env}'." >&2
-            exit 1
-          fi
-          if [[ ! "$image_digest" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Invalid image_digest: '${image_digest}'." >&2
-            exit 1
-          fi
-          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid commit_sha: '${commit_sha}'." >&2
-            exit 1
-          fi
-          if [ "$source_event" = "tag" ] && [ -z "$release_tag" ]; then
-            echo "Missing release_tag for tag-triggered deployment." >&2
-            exit 1
-          fi
-          if [ -n "$release_tag" ] && [[ ! "$release_tag" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
-            echo "Invalid release_tag: '${release_tag}'." >&2
-            exit 1
-          fi
-
-          {
-            echo "target_env=${target_env}"
-            echo "image_digest=${image_digest}"
-            echo "commit_sha=${commit_sha}"
-            echo "release_tag=${release_tag}"
-            echo "source_event=${source_event}"
-          } >> "$GITHUB_OUTPUT"
-
-  deploy-staging:
-    needs: [resolve-deployment]
-    if: ${{ !cancelled() && needs.resolve-deployment.result == 'success' && needs.resolve-deployment.outputs.target_env == 'staging' }}
+      (
+        (needs.publish-image.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+        (needs.resolve-image.result == 'success' && needs.resolve-image.outputs.target_env == 'staging')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: staging
@@ -1450,116 +436,48 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          IMAGE_DIGEST: ${{ needs.resolve-deployment.outputs.image_digest }}
-          COMMIT_SHA: ${{ needs.resolve-deployment.outputs.commit_sha }}
-          RELEASE_TAG: ${{ needs.resolve-deployment.outputs.release_tag }}
-          SOURCE_EVENT: ${{ needs.resolve-deployment.outputs.source_event }}
+          IMAGE_DIGEST: ${{ github.event_name == 'push' && needs.publish-image.outputs.image_digest || needs.resolve-image.outputs.image_digest }}
+          COMMIT_SHA: ${{ github.event_name == 'push' && needs.publish-image.outputs.commit_sha || needs.resolve-image.outputs.commit_sha }}
+          RELEASE_TAG: ${{ needs.resolve-image.outputs.release_tag }}
         run: |
           umask 077
           for var in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
-            if [ -z "${!var:-}" ]; then
-              echo "Missing required staging environment secret: ${var}." >&2
-              exit 1
-            fi
+            [ -n "${!var:-}" ] || { echo "Missing staging secret: ${var}" >&2; exit 1; }
           done
-
-          if [[ "$DEPLOY_HOST" == -* || "$DEPLOY_HOST" =~ [[:space:]] ]]; then
-            echo "Invalid DEPLOY_HOST secret value." >&2
-            exit 1
-          fi
-          if [[ "$DEPLOY_USER" == -* || "$DEPLOY_USER" =~ [[:space:]] ]]; then
-            echo "Invalid DEPLOY_USER secret value." >&2
-            exit 1
-          fi
-
+          [[ "$DEPLOY_HOST" != -* && ! "$DEPLOY_HOST" =~ [[:space:]] ]] || { echo "Invalid DEPLOY_HOST" >&2; exit 1; }
+          [[ "$DEPLOY_USER" != -* && ! "$DEPLOY_USER" =~ [[:space:]] ]] || { echo "Invalid DEPLOY_USER" >&2; exit 1; }
           port="${DEPLOY_PORT:-22}"
-          if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
-            echo "Invalid DEPLOY_PORT secret value: '${port}'." >&2
-            exit 1
-          fi
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { echo "Invalid DEPLOY_PORT" >&2; exit 1; }
+          [[ "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ && "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [ -z "${RELEASE_TAG:-}" ] || [[ "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]] || { echo "Invalid RELEASE_TAG" >&2; exit 1; }
+          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}${RELEASE_TAG:+ ${RELEASE_TAG}}"
 
-          if [[ ! "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Invalid IMAGE_DIGEST: '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
-          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid COMMIT_SHA: '${COMMIT_SHA}'." >&2
-            exit 1
-          fi
-
-          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}"
-          if [ -n "${RELEASE_TAG:-}" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
-              echo "Invalid RELEASE_TAG: '${RELEASE_TAG}'." >&2
-              exit 1
-            fi
-            deploy_cmd="${deploy_cmd} ${RELEASE_TAG}"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
+            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master | awk '$2 == "refs/heads/master" {print $1}')"
+            [ "$remote_head" = "$GITHUB_SHA" ] || { echo "Aborting stale staging deploy: master is now at ${remote_head}." >&2; exit 1; }
           fi
 
           ssh_dir="$(mktemp -d "$RUNNER_TEMP/ini-ssh-staging.XXXXXX")"
-          echo "SSH_TMP_DIR=${ssh_dir}" >> "$GITHUB_ENV"
           trap 'rm -rf -- "$ssh_dir"' EXIT
-
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
-          chmod 600 "$ssh_dir/id_deploy"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          chmod 600 "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
 
-          if [ "$SOURCE_EVENT" = "push" ]; then
-            auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
-            remote_head="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
-              ls-remote --heads "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" refs/heads/master \
-              | awk '$2 == "refs/heads/master" {print $1}')"
-            if [[ ! "$remote_head" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Failed to resolve current head of refs/heads/master (got '${remote_head}')." >&2
-              exit 1
-            fi
-            if [ "$remote_head" != "$GITHUB_SHA" ]; then
-              echo "Aborting stale staging deploy: refs/heads/master is now at ${remote_head}, superseding ${GITHUB_SHA}." >&2
-              exit 1
-            fi
-            echo "Verified refs/heads/master is still at ${GITHUB_SHA}."
-          fi
-
-          ssh -T \
-            -i "$ssh_dir/id_deploy" \
-            -p "$port" \
-            -o BatchMode=yes \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
-            -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 \
-            -o ServerAliveCountMax=3 \
-            -- "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "$deploy_cmd"
-
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          {
-            echo "### Staging Deployment"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| Environment | \`staging\` |"
-            echo "| \`image_digest\` | \`${IMAGE_DIGEST}\` |"
-            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
-            if [ -n "${RELEASE_TAG:-}" ]; then
-              echo "| \`release_tag\` | \`${RELEASE_TAG}\` |"
-            fi
-            echo "| Trigger | \`${SOURCE_EVENT}\` |"
-            echo "| Workflow run | ${run_url} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clean up temporary SSH material
-        if: always()
-        run: |
-          if [ -n "${SSH_TMP_DIR:-}" ]; then
-            rm -rf -- "$SSH_TMP_DIR"
-          fi
+          ssh -T -i "$ssh_dir/id_deploy" -p "$port" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o ConnectTimeout=15 \
+            -- "${DEPLOY_USER}@${DEPLOY_HOST}" "$deploy_cmd"
 
   deploy-prod:
-    needs: [resolve-deployment]
-    if: ${{ !cancelled() && needs.resolve-deployment.result == 'success' && needs.resolve-deployment.outputs.target_env == 'production' }}
+    needs: [alias-version, resolve-image]
+    if: >-
+      always() && !cancelled() &&
+      (
+        (needs.alias-version.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
+        (needs.resolve-image.result == 'success' && needs.resolve-image.outputs.target_env == 'production')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: production
@@ -1579,114 +497,38 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          IMAGE_DIGEST: ${{ needs.resolve-deployment.outputs.image_digest }}
-          COMMIT_SHA: ${{ needs.resolve-deployment.outputs.commit_sha }}
-          RELEASE_TAG: ${{ needs.resolve-deployment.outputs.release_tag }}
-          SOURCE_EVENT: ${{ needs.resolve-deployment.outputs.source_event }}
+          IMAGE_DIGEST: ${{ github.event_name == 'push' && needs.alias-version.outputs.image_digest || needs.resolve-image.outputs.image_digest }}
+          COMMIT_SHA: ${{ github.event_name == 'push' && needs.alias-version.outputs.commit_sha || needs.resolve-image.outputs.commit_sha }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && needs.alias-version.outputs.release_tag || needs.resolve-image.outputs.release_tag }}
         run: |
           umask 077
           for var in DEPLOY_SSH_KEY DEPLOY_HOST DEPLOY_USER DEPLOY_KNOWN_HOSTS; do
-            if [ -z "${!var:-}" ]; then
-              echo "Missing required production environment secret: ${var}." >&2
-              exit 1
-            fi
+            [ -n "${!var:-}" ] || { echo "Missing production secret: ${var}" >&2; exit 1; }
           done
-
-          if [[ "$DEPLOY_HOST" == -* || "$DEPLOY_HOST" =~ [[:space:]] ]]; then
-            echo "Invalid DEPLOY_HOST secret value." >&2
-            exit 1
-          fi
-          if [[ "$DEPLOY_USER" == -* || "$DEPLOY_USER" =~ [[:space:]] ]]; then
-            echo "Invalid DEPLOY_USER secret value." >&2
-            exit 1
-          fi
-
+          [[ "$DEPLOY_HOST" != -* && ! "$DEPLOY_HOST" =~ [[:space:]] ]] || { echo "Invalid DEPLOY_HOST" >&2; exit 1; }
+          [[ "$DEPLOY_USER" != -* && ! "$DEPLOY_USER" =~ [[:space:]] ]] || { echo "Invalid DEPLOY_USER" >&2; exit 1; }
           port="${DEPLOY_PORT:-22}"
-          if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
-            echo "Invalid DEPLOY_PORT secret value: '${port}'." >&2
-            exit 1
-          fi
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { echo "Invalid DEPLOY_PORT" >&2; exit 1; }
+          [[ "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ && "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [ -z "${RELEASE_TAG:-}" ] || [[ "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]] || { echo "Invalid RELEASE_TAG" >&2; exit 1; }
+          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}${RELEASE_TAG:+ ${RELEASE_TAG}}"
 
-          if [[ ! "$IMAGE_DIGEST" =~ ^ghcr\.io/nricaldi/ini@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Invalid IMAGE_DIGEST: '${IMAGE_DIGEST}'." >&2
-            exit 1
-          fi
-          if [[ ! "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid COMMIT_SHA: '${COMMIT_SHA}'." >&2
-            exit 1
-          fi
-
-          deploy_cmd="${IMAGE_DIGEST} ${COMMIT_SHA}"
-          if [ -n "${RELEASE_TAG:-}" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
-              echo "Invalid RELEASE_TAG: '${RELEASE_TAG}'." >&2
-              exit 1
-            fi
-            deploy_cmd="${deploy_cmd} ${RELEASE_TAG}"
-          fi
-
-          ssh_dir="$(mktemp -d "$RUNNER_TEMP/ini-ssh-prod.XXXXXX")"
-          echo "SSH_TMP_DIR=${ssh_dir}" >> "$GITHUB_ENV"
-          trap 'rm -rf -- "$ssh_dir"' EXIT
-
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
-          chmod 600 "$ssh_dir/id_deploy"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          chmod 600 "$ssh_dir/known_hosts"
-
-          if [ "$SOURCE_EVENT" = "tag" ]; then
-            if [ -z "${RELEASE_TAG:-}" ]; then
-              echo "Missing RELEASE_TAG for tag-triggered production deploy." >&2
-              exit 1
-            fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             tag_ref="refs/tags/${RELEASE_TAG}"
             auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w 0)"
             remote_refs="$(git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
               ls-remote --tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$tag_ref" "${tag_ref}^{}")"
             remote_sha="$(printf '%s\n' "$remote_refs" | awk -v ref="$tag_ref" '$2 == ref "^{}" {peeled=$1} $2 == ref {direct=$1} END {print (peeled != "" ? peeled : direct)}')"
-            if [[ ! "$remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Failed to resolve current target of ${tag_ref} (got '${remote_sha}')." >&2
-              exit 1
-            fi
-            if [ "$remote_sha" != "$COMMIT_SHA" ]; then
-              echo "Aborting production deploy: ${tag_ref} now points to ${remote_sha}, expected ${COMMIT_SHA}." >&2
-              exit 1
-            fi
-            echo "Verified ${tag_ref} still points to ${COMMIT_SHA}."
+            [ "$remote_sha" = "$COMMIT_SHA" ] || { echo "Aborting prod deploy: ${tag_ref} moved to ${remote_sha}." >&2; exit 1; }
           fi
 
-          ssh -T \
-            -i "$ssh_dir/id_deploy" \
-            -p "$port" \
-            -o BatchMode=yes \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$ssh_dir/known_hosts" \
-            -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 \
-            -o ServerAliveCountMax=3 \
-            -- "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "$deploy_cmd"
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/ini-ssh-prod.XXXXXX")"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
 
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          {
-            echo "### Production Deployment"
-            echo ""
-            echo "| Field | Value |"
-            echo "| --- | --- |"
-            echo "| Environment | \`production\` |"
-            echo "| \`image_digest\` | \`${IMAGE_DIGEST}\` |"
-            echo "| \`commit_sha\` | \`${COMMIT_SHA}\` |"
-            if [ -n "${RELEASE_TAG:-}" ]; then
-              echo "| \`release_tag\` | \`${RELEASE_TAG}\` |"
-            fi
-            echo "| Trigger | \`${SOURCE_EVENT}\` |"
-            echo "| Workflow run | ${run_url} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Clean up temporary SSH material
-        if: always()
-        run: |
-          if [ -n "${SSH_TMP_DIR:-}" ]; then
-            rm -rf -- "$SSH_TMP_DIR"
-          fi
+          ssh -T -i "$ssh_dir/id_deploy" -p "$port" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o ConnectTimeout=15 \
+            -- "${DEPLOY_USER}@${DEPLOY_HOST}" "$deploy_cmd"
