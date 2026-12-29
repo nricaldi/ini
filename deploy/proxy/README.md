@@ -8,7 +8,7 @@ for legacy SQLite/media discovery and Resend domain setup.
 ## Host layout and network isolation
 
 - `/srv/ini/proxy/`: `compose.yaml`, `Caddyfile`, `.env` (`0600`). Owns ports
-  `80`/`443`, `ini_prod_proxy` (`172.30.251.0/28`, Caddy `172.30.251.2`,
+  `80`/`443` (TCP) and `443` (UDP for HTTP/3), `ini_prod_proxy` (`172.30.251.0/28`, Caddy `172.30.251.2`,
   egress enabled for ACME and Resend), and `ini_staging_proxy`
   (`172.30.252.0/28`, `internal: true`, Caddy `172.30.252.2`, zero egress).
 - `/srv/ini/{prod,staging}/`: `.env` (`0600`), `backups/` (`0700`), `releases/`,
@@ -29,7 +29,7 @@ for legacy SQLite/media discovery and Resend domain setup.
 ## Bootstrap on the 1 GB Nanode
 
 1. Configure a 2 GB swapfile (`vm.swappiness=10`) and firewall TCP `22`, `80`,
-   `443` (IPv4 + IPv6).
+   `443` and UDP `443` (IPv4 + IPv6, for HTTP/3).
 2. Create directories owned by the non-root deploy user (`APP_UID`/`APP_GID`):
 
 ```sh
@@ -51,6 +51,11 @@ sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" \
 ```sh
 cd /srv/ini/proxy && docker compose --project-name ini-proxy --env-file /srv/ini/proxy/.env up -d
 ```
+
+When updating `deploy/proxy/compose.yaml` or `Caddyfile` on an existing host
+(routine app deploys do not touch `/srv/ini/proxy/`), apply any required
+firewall changes (such as allowing UDP `443`), copy the updated files into
+`/srv/ini/proxy/`, and rerun the `docker compose ... up -d` command above.
 
 ## Deploying and resource retention
 
