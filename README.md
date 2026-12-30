@@ -24,10 +24,10 @@ intentionally testing delivery. Contact submissions are saved to SQLite before
 any email notification is attempted.
 
 For a native development setup, use Python 3.11, create a virtual environment,
-install `requirements.txt`, and use `manage.py` directly. Set
-`DJANGO_DB_PATH` to a local path such as `state/db.sqlite3` before migrating
-to keep runtime state under `state/`. Set environment variables in your shell
-for native runs.
+install `requirements.txt`, and use `manage.py` directly. Create `state/`
+(`mkdir -p state`) and set `DJANGO_DB_PATH` to a local path such as
+`state/db.sqlite3` before migrating to keep runtime state under `state/`. Set
+environment variables in your shell for native runs.
 
 ## Staging and production deployment
 
