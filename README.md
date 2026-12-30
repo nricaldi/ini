@@ -26,8 +26,8 @@ any email notification is attempted.
 For a native development setup, use Python 3.11, create a virtual environment,
 install `requirements.txt`, and use `manage.py` directly. Set
 `DJANGO_DB_PATH` to a local path such as `state/db.sqlite3` before migrating
-so you don't modify the database tracked in Git. Set environment variables in
-your shell for native runs.
+to keep runtime state under `state/`. Set environment variables in your shell
+for native runs.
 
 ## Staging and production deployment
 
@@ -75,79 +75,6 @@ make prod-status
 make staging-logs
 make prod-logs
 ```
-
-## Deploy on Linode
-
-Before migrating the live site, identify the running release, proxy, SQLite
-file and media directory. Use SQLite's backup API or stop writes while taking
-the database backup. Back up uploaded media and rehearse restoring both in a
-restricted recovery environment. Use production data from the server rather
-than the SQLite file in the repo. When upgrading from Django 3.0, plan to sign
-in to the admin again because the old session format is unsupported.
-
-On a host with Docker Compose, check out a specific Git revision. Create a
-persistent state directory outside the checkout and set its owner to the
-numeric UID/GID used by the container. Set these in the deploy shell or in
-the checkout's `.env`:
-
-- `APP_STATE_DIR` — absolute path to the persistent directory.
-- `APP_UID` and `APP_GID` — IDs of its owner.
-- `APP_PORT` — loopback port for the proxy, default `8000`.
-- `DJANGO_DEBUG=0`, `DJANGO_ALLOWED_HOSTS` (comma-separated public hostnames),
-  and a fresh, private `DJANGO_SECRET_KEY`.
-- `DJANGO_ALLOW_INDEXING` — set to `1` only in production to publish
-  `/sitemap.xml` and the public `/robots.txt` allowlist. Defaults to `0`
-  (disallows crawling in `/robots.txt` and returns `404` for `/sitemap.xml`),
-  which is safe for local development and staging.
-- `DJANGO_CONTACT_RECIPIENT_EMAIL` — destination inbox for contact leads.
-- `DJANGO_DEFAULT_FROM_EMAIL` and `RESEND_API_KEY` for Resend over HTTPS.
-  Follow the setup below before enabling notifications.
-- `DJANGO_TRUSTED_PROXIES` — comma-separated proxy IPs/CIDRs (defaults to
-  `127.0.0.1,::1`) trusted for `X-Forwarded-For` client IP resolution. When
-  running `compose.yaml` behind a reverse proxy on the Docker host, Django sees
-  the Compose bridge gateway IP as `REMOTE_ADDR` instead of `127.0.0.1`; set
-  `DJANGO_TRUSTED_PROXIES` to that exact gateway IP (see [Environment
-  variables](#environment-variables) below).
-
-Keep `.env` private. Restore the database as `db.sqlite3` and the uploads
-under `media/` inside the state directory.
-
-```sh
-docker compose build web
-docker compose run --rm web python manage.py check
-docker compose run --rm web python manage.py migrate --plan
-docker compose run --rm web python manage.py migrate
-docker compose run --rm web python manage.py collectstatic --noinput
-docker compose up -d --no-build web
-docker compose logs --tail=50 web
-```
-
-Stop writes during a migration that could be incompatible with the running
-release. Configure the host reverse proxy to terminate TLS, preserve the
-public Host header, overwrite `X-Forwarded-Proto` with the actual scheme, and
-proxy to the loopback port. Serve `/static/` and `/media/` from the state's
-`staticfiles/` and `media/` directories with read access for the proxy.
-Verify the homepage, gallery, CSS, and admin over HTTPS before switching
-traffic from the old service.
-
-Record the previous revision before deploying. For a code-only rollback,
-rebuild it and recollect its static assets. For incompatible schema changes,
-stop writes and plan a reverse migration or restore the matching database
-backup, accounting for any data written since the backup.
-
-When rolling back this upgrade to Django 3.0.5, pause traffic and take a
-fresh backup before changing state. Clear all database sessions before
-starting the old release so it can accept requests from browsers with
-Django 5.2 session cookies. This signs everyone out. After rebuilding the
-old image, run these commands against the same persistent state:
-
-```sh
-docker compose run --rm web python manage.py shell -c 'from django.contrib.sessions.models import Session; Session.objects.all().delete()'
-docker compose run --rm web python manage.py collectstatic --clear --noinput
-```
-
-The second command clears the generated `STATIC_ROOT` before copying the old
-assets. Keep traffic paused until collection and any schema rollback are complete.
 
 ## Static gallery
 
@@ -199,8 +126,7 @@ returns an error and no email is sent. When `DJANGO_DISABLE_CONTACT_EMAIL=1`
    The visitor's address goes in `Reply-To`.
 3. Inject a sending-only key scoped to the verified domain as `RESEND_API_KEY`
    through protected deployment configuration. Keep the key out of Git, build
-   arguments, logs and preview environments. Remove legacy SMTP credentials
-   from the app environment after cutover.
+   arguments, logs, and non-production environments.
 4. Allow outbound HTTPS to `api.resend.com` on TCP 443. The
    [Anymail Resend backend](https://anymail.dev/en/stable/esps/resend/)
    uses `DJANGO_EMAIL_TIMEOUT` (10 seconds by default) for HTTP requests.

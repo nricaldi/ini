@@ -3,7 +3,7 @@
 Runs production (`ini-prod`) and staging (`ini-staging`) as separate Compose
 projects behind shared Caddy (`ini-proxy`) on one Ubuntu 24.04 Nanode
 (**1 vCPU, 1 GB RAM, 25 GB SSD**). See the root [README.md](../../README.md)
-for legacy SQLite/media discovery and Resend domain setup.
+for local development, static gallery, SEO, and Resend domain setup.
 
 ## Host layout and network isolation
 
@@ -96,84 +96,18 @@ referenced by a kept release while never touching `db.rollback.*` or
 referenced by `current`, `previous`, unresolved releases, or running containers
 across either environment.
 
-## Cutover and lead-preserving rollback
+## Lead-preserving rollback
 
-1. **Pre-cutover baseline**: lower TTL (`iniservices.com` + `www.iniservices.com`
-   `A`+`AAAA`) to `300s` >=24h prior. Stop writes on the old Linode (stop Apache),
-   take a consistent SQLite `.backup()` and offline legacy `media/` archive,
-   transfer `db.sqlite3` to `/srv/ini/prod/state/db.sqlite3`, and record the
-   cutover baseline (`SELECT COALESCE(MAX(id), 0) FROM ini_app_testimonial;`,
-   `ContactSubmission` baseline = `0`).
-2. **Cutover**: deploy `ini-prod` (on the first pre-DNS deploy, run
-   `sudo INI_SKIP_PUBLIC_TLS=1 /usr/local/sbin/ini-deploy prod -- "ghcr.io/nricaldi/ini@sha256:<64-hex> <40-hex-commit> [release-tag]"`
-   as shown in [Section 5 below](#5-first-deploy-bootstrap-behavior--staging-healthcheck-credentials)),
-   flip apex + `www` `A` and `AAAA` to the Nanode, and verify HTTPS
-   (IPv4 + IPv6), canonical redirect, static files, and an authorized Resend test.
-3. **Rollback to the old Linode (preserving new leads)**:
-   - Hold `/srv/ini/.deploy.lock` while stopping `ini-prod` `web` (independent of
-     `current`), confirming zero running writers (so Caddy returns `502` during
-     DNS propagation instead of accepting writes), and taking a private
-     timestamped SQLite snapshot and CSV lead export:
-
-```sh
-sudo flock /srv/ini/.deploy.lock bash -euo pipefail -c '
-  umask 077
-  ts=$(date -u +%Y%m%dT%H%M%SZ)
-  snap="/srv/ini/prod/backups/db.rollback.${ts}.sqlite3"
-  csv="/srv/ini/prod/backups/post-cutover-leads.${ts}.csv"
-  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
-  [ -z "$ids" ] || docker stop $ids
-  ids=$(docker ps -q --filter label=com.docker.compose.project=ini-prod --filter label=com.docker.compose.service=web)
-  test -z "$ids"
-  python3 - "$snap" <<'\''PY'\''
-import sqlite3, sys
-from contextlib import closing
-with closing(sqlite3.connect("/srv/ini/prod/state/db.sqlite3")) as src, closing(sqlite3.connect(sys.argv[1])) as dst:
-    src.backup(dst)
-PY
-  sqlite3 -header -csv "$snap" \
-    "SELECT id, name, email, message, created_at FROM ini_app_contactsubmission WHERE id > 0 ORDER BY id;" \
-    > "$csv"
-  printf "Saved %s and %s\n" "$snap" "$csv"
-'
-```
-
-   - Copy the printed `post-cutover-leads.<ts>.csv` and `db.rollback.<ts>.sqlite3`
-     files to a fresh private directory on your local workstation while keeping
-     restricted permissions on both hosts (because `sudo flock` writes them
-     root-owned under `umask 077`, stream them via `sudo cat` over an admin SSH
-     alias with passwordless `sudo`—or `scp` as `root` if root SSH is enabled;
-     always pass `ssh -T` so no TTY modifies the binary SQLite stream):
-
-```sh
-(
-  set -euo pipefail
-  umask 077
-  ts="20260101T000000Z" # replace with the timestamp printed above
-  out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ini-rollback.${ts}.XXXXXX")"
-  ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/post-cutover-leads.${ts}.csv" > "${out_dir}/post-cutover-leads.${ts}.csv.part"
-  ssh -T -- ini-nanode "sudo cat /srv/ini/prod/backups/db.rollback.${ts}.sqlite3" > "${out_dir}/db.rollback.${ts}.sqlite3.part"
-  mv -- "${out_dir}/post-cutover-leads.${ts}.csv.part" "${out_dir}/post-cutover-leads.${ts}.csv"
-  mv -- "${out_dir}/db.rollback.${ts}.sqlite3.part" "${out_dir}/db.rollback.${ts}.sqlite3"
-  printf 'Saved exports in %s\n' "$out_dir"
-)
-```
-
-     Verify non-empty/row count locally, and reconcile any leads not already
-     delivered via Resend (legacy Django 3.0 has no `ContactSubmission` table).
-   - Start Apache on the old Linode and revert `iniservices.com` + `www.iniservices.com`
-     `A`+`AAAA` records.
-4. **Same-host release rollback**:
-   - **Schema-compatible rollback** (normal case): deploy the previous verified
-     digest from `/srv/ini/<env>/verified-digests` via `ini-deploy`. Because
-     `ini-deploy` never overwrites `db.sqlite3`, any leads collected after
-     cutover are preserved in place.
-   - **Pre-`migrate` failure**: if a deploy fails during writer stop or backup
-     (before `migrate`), `ini-deploy` automatically attempts to restart the
-     previous verified image because `db.sqlite3` is untouched.
-   - **Post-`migrate` / incompatible-schema rollback**: see the
-     [Incompatible-rollback lead reconciliation runbook](#incompatible-rollback-lead-reconciliation-runbook)
-     below. Never overwrite `db.sqlite3` without exporting new leads first.
+- **Schema-compatible rollback** (normal case): deploy the previous verified
+  digest from `/srv/ini/<env>/verified-digests` via `ini-deploy` (or
+  `workflow_dispatch` from `master`). Because `ini-deploy` never overwrites
+  `db.sqlite3`, any leads collected since that release are preserved in place.
+- **Pre-`migrate` failure**: if a deploy fails during writer stop or backup
+  (before `migrate`), `ini-deploy` automatically attempts to restart the
+  previous verified image because `db.sqlite3` is untouched.
+- **Post-`migrate` / incompatible-schema rollback**: see the
+  [Incompatible-rollback lead reconciliation runbook](#incompatible-rollback-lead-reconciliation-runbook)
+  below. Never overwrite `db.sqlite3` without exporting new leads first.
 
 ## Image-pinned host deployment (`ini-deploy`)
 
